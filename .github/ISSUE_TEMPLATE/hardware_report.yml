@@ -1,0 +1,37 @@
+name: 硬件与设备兼容性报告 / Hardware Report
+description: 反馈跨机器 VK03 连接测试、HWiNFO 传感器适配或主板风扇支持
+title: "[Hardware]: "
+labels: ["hardware"]
+body:
+  - type: input
+    id: hardware
+    attributes:
+      label: 硬件配置（CPU / 主板 / 显卡）
+      placeholder: 例如 Ryzen 7 7840HS / 笔记本集成显卡 / RTX 4060 Laptop
+    validations:
+      required: true
+  - type: dropdown
+    id: connection
+    attributes:
+      label: VK03 接线方式
+      options:
+        - 无副屏（仅测试预览与 HWiNFO 传感器）
+        - 主板内置 USB 2.0 9-pin 排针
+        - USB-A 数据线直连主板
+        - 经过 USB 集线器 / 扩展坞
+    validations:
+      required: true
+  - type: input
+    id: driver
+    attributes:
+      label: MI_03 驱动状态（设备管理器）
+      placeholder: 例如 libusb-win32 / WinUSB / 未接屏幕
+  - type: textarea
+    id: probe
+    attributes:
+      label: --probe 或 --hwinfo-dump 输出（请删除任何设备序列号或敏感路径）
+      placeholder: 运行 ./PaneLite.exe --probe reports 或 ./PaneLite.exe --hwinfo-dump reports 后粘贴文本内容
+  - type: textarea
+    id: notes
+    attributes:
+      label: 实测现象（首帧、色序、偏色、休眠恢复或缺失读数）

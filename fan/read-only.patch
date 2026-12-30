@@ -1,0 +1,263 @@
+--- a/Hardware/Motherboard/Lpc/LpcIO.cs
++++ b/Hardware/Motherboard/Lpc/LpcIO.cs
+@@ -20,15 +20,46 @@
+ 
+     public LpcIO(Motherboard motherboard)
+     {
++        if (motherboard.Manufacturer != Manufacturer.MSI ||
++            motherboard.SMBios.Board.ProductName != "MAG B660M MORTAR MAX WIFI DDR4 (MS-7D97)")
++            return;
++
+         if (!Mutexes.WaitIsaBus(100))
+-            return;
+-
+-        Detect(motherboard);
+-
+-        Mutexes.ReleaseIsaBus();
+-
+-        if (Ipmi.IsBmcPresent())
+-            _superIOs.Add(new Ipmi(motherboard.Manufacturer));
++            throw new TimeoutException("ISA busy");
++        try
++        {
++            for (int i = 0; i < REGISTER_PORTS.Length; i++)
++            {
++                var port = new LpcPort(REGISTER_PORTS[i], VALUE_PORTS[i]);
++                bool retained = false;
++                try
++                {
++                    port.WinbondNuvotonFintekEnter();
++                    ushort address;
++                    try
++                    {
++                        byte id = port.ReadByte(CHIP_ID_REGISTER);
++                        byte rev = port.ReadByte(CHIP_REVISION_REGISTER);
++                        if (id != 0xD5 || rev != 0x92)
++                            continue;
++                        port.FindBars();
++                        port.Select(WINBOND_NUVOTON_HARDWARE_MONITOR_LDN);
++                        address = port.ReadWord(BASE_ADDRESS_REGISTER);
++                        Thread.Sleep(1);
++                        if (address != port.ReadWord(BASE_ADDRESS_REGISTER) ||
++                            address < 0x100 || (address & 0xF007) != 0)
++                            throw new InvalidOperationException("Invalid LPC address");
++                    }
++                    finally { port.WinbondNuvotonFintekExit(); }
++
++                    _superIOs.Add(new Nct677X(port, Chip.NCT6687D, 0x92, address));
++                    retained = true;
++                    break;
++                }
++                finally { if (!retained) port.Close(); }
++            }
++        }
++        finally { Mutexes.ReleaseIsaBus(); }
+     }
+ 
+     public ISuperIO[] SuperIO => _superIOs.ToArray();
+--- a/Hardware/Motherboard/Lpc/Nct677X.cs
++++ b/Hardware/Motherboard/Lpc/Nct677X.cs
+@@ -38,6 +38,8 @@
+ 
+     public Nct677X(LpcPort lpcPort, Chip chip, byte revision, ushort port)
+     {
++        if (chip != Chip.NCT6687D)
++            throw new NotSupportedException();
+         Chip = chip;
+         _revision = revision;
+         _port = port;
+@@ -401,10 +403,8 @@
+             case Chip.NCT6683D:
+             case Chip.NCT6686D:
+             case Chip.NCT6687D:
+-                Fans = new float?[17];
+-                Controls = new float?[8];
+-                Voltages = new float?[14];
+-                Temperatures = new float?[11];
++                // VKLight only reads the eight tachometers named in SuperIOHardware.
++                Fans = new float?[8];
+ 
+                 // CPU
+                 // System
+@@ -478,20 +478,8 @@
+                 _initialFanControlMode = new byte[_fanRpmRegister.Length];
+                 _initialFanPwmCommand = new byte[_fanRpmRegister.Length];
+ 
+-                // initialize
+-                const ushort initRegister = 0x180;
+-                byte data = ReadByte(initRegister);
+-                if ((data & 0x80) == 0)
+-                {
+-                    WriteByte(initRegister, (byte)(data | 0x80));
+-                }
+-
+-                // enable SIO voltage
+-                WriteByte(0x1BB, 0x61);
+-                WriteByte(0x1BC, 0x62);
+-                WriteByte(0x1BD, 0x63);
+-                WriteByte(0x1BE, 0x64);
+-                WriteByte(0x1BF, 0x65);
++                // No hardware configuration, voltage setup or fan control.
++                _temperaturesSource = [];
+                 break;
+ 
+             case Chip.NCT6687DR:
+@@ -659,13 +647,43 @@
+ 
+     public void Update()
+     {
+-        if (!_isNuvotonVendor)
+-            return;
+-
+-        if (!Mutexes.WaitIsaBus(10))
+-            return;
+-
+-        DisableIOSpaceLock();
++        // Do not hold the shared ISA lock while waiting for a stale selector.
++        int? observed = null;
++        var timer = Stopwatch.StartNew();
++        while (true)
++        {
++            if (!Mutexes.WaitIsaBus(10))
++                throw new TimeoutException("ISA busy");
++            try
++            {
++                ushort pagePort = (ushort)(_port + EC_SPACE_PAGE_REGISTER_OFFSET);
++                byte page = _lpcPort.ReadIoPort(pagePort);
++                if (page == EC_SPACE_PAGE_SELECT)
++                {
++                    ReadSensors();
++                    return;
++                }
++
++                int selector = (page << 8) | _lpcPort.ReadIoPort((ushort)(_port + EC_SPACE_INDEX_REGISTER_OFFSET));
++                if (observed.HasValue && observed.Value != selector)
++                    throw new TimeoutException("EC selector changing");
++                observed = selector;
++                if (timer.ElapsedMilliseconds >= 500)
++                {
++                    // Reset only the indirect read address. Never write to the data port.
++                    _lpcPort.WriteIoPort(pagePort, EC_SPACE_PAGE_SELECT);
++                    ReadSensors();
++                    return;
++                }
++            }
++            finally { Mutexes.ReleaseIsaBus(); }
++            Thread.Sleep(25);
++        }
++    }
++
++    private void ReadSensors()
++    {
++        // Voltage, temperature and control lists are empty in this build.
+ 
+         for (int i = 0; i < Voltages.Length; i++)
+         {
+@@ -892,6 +910,8 @@
+                 byte high = ReadByte(_fanRpmRegister[i]);
+                 byte low = ReadByte((ushort)(_fanRpmRegister[i] + 1));
+ 
++                if (ReadByte(_fanRpmRegister[i]) != high)
++                    throw new InvalidOperationException("Unstable tachometer");
+                 //13-bit fan ?
+                 if (fcrList.Contains(_fanRpmRegister[i]))
+                 {
+@@ -918,7 +938,6 @@
+             }
+         }
+ 
+-        Mutexes.ReleaseIsaBus();
+     }
+ 
+     /// <inheritdoc />
+@@ -1109,34 +1128,23 @@
+         byte page = (byte)(address >> 8);
+         byte index = (byte)(address & 0xFF);
+ 
+-        //wait for access, access == EC_SPACE_PAGE_SELECT
+-        //timeout: after 500ms, abort and force access
+-        byte access;
+-
+-        DateTime timeout = DateTime.UtcNow.AddMilliseconds(500);
+-        while (true)
+-        {
+-            access = _lpcPort.ReadIoPort((ushort)(_port + EC_SPACE_PAGE_REGISTER_OFFSET));
+-            if (access == EC_SPACE_PAGE_SELECT || DateTime.UtcNow > timeout)
+-                break;
+-
+-            Thread.Sleep(1);
+-        }
+-
+-        if (access != EC_SPACE_PAGE_SELECT)
+-        {
+-            // Failed to gain access: force register access
+-            _lpcPort.WriteIoPort((ushort)(_port + EC_SPACE_PAGE_REGISTER_OFFSET), EC_SPACE_PAGE_SELECT);
+-        }
+-
+-        _lpcPort.WriteIoPort((ushort)(_port + EC_SPACE_PAGE_REGISTER_OFFSET), page);
+-        _lpcPort.WriteIoPort((ushort)(_port + EC_SPACE_INDEX_REGISTER_OFFSET), index);
+-        byte result = _lpcPort.ReadIoPort((ushort)(_port + EC_SPACE_DATA_REGISTER_OFFSET));
+-
+-        //free access for other instances
+-        _lpcPort.WriteIoPort((ushort)(_port + EC_SPACE_PAGE_REGISTER_OFFSET), EC_SPACE_PAGE_SELECT);
+-
+-        return result;
++        if (address is < 0x140 or > 0x14F)
++            throw new NotSupportedException();
++
++        ushort pagePort = (ushort)(_port + EC_SPACE_PAGE_REGISTER_OFFSET);
++        ushort indexPort = (ushort)(_port + EC_SPACE_INDEX_REGISTER_OFFSET);
++        if (_lpcPort.ReadIoPort(pagePort) != EC_SPACE_PAGE_SELECT)
++            throw new TimeoutException("EC busy during sample");
++        _lpcPort.WriteIoPort(pagePort, page);
++        try
++        {
++            _lpcPort.WriteIoPort(indexPort, index);
++            return _lpcPort.ReadIoPort((ushort)(_port + EC_SPACE_DATA_REGISTER_OFFSET));
++        }
++        finally
++        {
++            _lpcPort.WriteIoPort(pagePort, EC_SPACE_PAGE_SELECT);
++        }
+     }
+ 
+     private void WriteByte(ushort address, byte value)
+--- a/Hardware/Mutexes.cs
++++ b/Hardware/Mutexes.cs
+@@ -68,7 +68,7 @@
+ 
+     public static bool WaitIsaBus(int millisecondsTimeout)
+     {
+-        return WaitMutex(_isaBusMutex, millisecondsTimeout);
++        return _isaBusMutex != null && WaitMutex(_isaBusMutex, millisecondsTimeout);
+     }
+ 
+     public static void ReleaseIsaBus()
+--- a/PawnIo/PawnIo.cs
++++ b/PawnIo/PawnIo.cs
+@@ -13,6 +13,7 @@
+ 
+ public class PawnIo
+ {
++    public static bool VKLightReadOnly7D97 => true;
+     private const uint DEVICE_TYPE = 41394u << 16;
+     private const int FN_NAME_LENGTH = 32;
+     private const uint IOCTL_PIO_EXECUTE_FN = 0x841 << 2;
+@@ -110,6 +111,8 @@
+             {
+                 if (PInvoke.DeviceIoControl((HANDLE)_handle.DangerousGetHandle(), (uint)ControlCode.Execute, pIn, (uint)totalInput.Length, pOut, (uint)output.Length, &read, null))
+                 {
++                    if (read != output.Length)
++                        throw new IOException("Incomplete PawnIO reply");
+                     long[] outp = new long[read / sizeof(long)];
+                     Buffer.BlockCopy(output, 0, outp, 0, (int)read);
+                     return outp;
+@@ -117,7 +120,7 @@
+             }
+         }
+ 
+-        return new long[outLength];
++        throw new IOException(IsLoaded ? "PawnIO I/O error" : "PawnIO unavailable");
+     }
+ 
+     public unsafe int ExecuteHr(string name, long[] inBuffer, uint inSize, long[] outBuffer, uint outSize, out uint returnSize)
