@@ -1,4 +1,4 @@
-# Standalone build. Does not call Cargo, launch the reader or modify dist.
+﻿# Standalone build. Does not call Cargo, launch the reader or modify dist.
 param([switch]$Check)
 $ErrorActionPreference = 'Stop'
 $files = Import-PowerShellDataFile "$PSScriptRoot/files.psd1"
@@ -62,16 +62,20 @@ try {
         if ((Get-FileHash -LiteralPath "$lib/$path").Hash -ne $verified[$path]) { throw "只读源码不匹配 $path" }
     }
     Copy-Item -LiteralPath "$PSScriptRoot/packages.lock.json" -Destination $lib
-    # Exclude every other driver module from this motherboard-only companion.
+    # Exclude every other driver module from this motherboard-only companion,
+    # and pin net472 reference assemblies explicitly so --locked-mode matches
+    # both machines with and without the Visual Studio 4.7.2 Targeting Pack.
     @'
 <Project>
   <ItemGroup>
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="All" />
     <EmbeddedResource Remove="Resources\PawnIo\*.bin" />
     <EmbeddedResource Include="Resources\PawnIo\LpcIO.bin" />
   </ItemGroup>
 </Project>
 '@ | Set-Content -LiteralPath "$lib/Directory.Build.targets" -Encoding utf8
     $flags = @('-p:TargetFrameworks=net472','-p:RuntimeIdentifiers=','-p:Platform=x64',
+        '-p:AutomaticallyUseReferenceAssemblyPackages=false',
         '-p:GeneratePackageOnBuild=false','-p:GenerateDocumentationFile=false',
         '-p:UseSharedCompilation=false','-p:DebugType=None')
     & $sdk restore LibreHardwareMonitorLib.csproj @flags --locked-mode --source https://api.nuget.org/v3/index.json --disable-build-servers | Out-Host

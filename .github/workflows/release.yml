@@ -25,11 +25,13 @@ jobs:
         with:
           components: rustfmt, clippy
 
-      - name: Build and verify
+      - name: Build, lint, and test
         shell: pwsh
-        run: |
-          pwsh -File ./build.ps1 -Check
-          pwsh -File ./package.ps1
+        run: pwsh -File ./build.ps1 -Check
+
+      - name: Build release archives
+        shell: pwsh
+        run: pwsh -File ./package.ps1
 
       - name: Generate SHA256SUMS.txt
         shell: pwsh
