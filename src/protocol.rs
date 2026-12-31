@@ -180,6 +180,15 @@ pub fn pack_calibrated(src: &[u8], out: &mut [u8], flip: bool, color: crate::col
     let lut = crate::color::ColorLut::from_profile(color);
     out[..8].copy_from_slice(&[255, 0, 0, 0, 0, 0x16, 0x83, 0xc0]);
     out[LENGTH - 8..].copy_from_slice(&[255, 192, 0, 0, 0, 0, 0, 0]);
+    #[cfg(target_arch = "x86_64")]
+    if lut.identity {
+        if flip {
+            pack_standard::<true>(src, &mut out[8..LENGTH - 8]);
+        } else {
+            pack_standard::<false>(src, &mut out[8..LENGTH - 8]);
+        }
+        return;
+    }
     for (x, row) in out[8..LENGTH - 8]
         .as_chunks_mut::<720>()
         .0
@@ -196,6 +205,210 @@ pub fn pack_calibrated(src: &[u8], out: &mut [u8], flip: bool, color: crate::col
                 pair_calibrated(&src[a..], &src[b..], &lut)
             };
             d.copy_from_slice(&px);
+        }
+    }
+}
+
+/// The packet already contains the clean instrument layer. Each UYVY group
+/// represents two vertically adjacent RGBA pixels, including after rotation.
+pub fn patch_effects(
+    src: &[u8],
+    clean: &[u8],
+    packet: &mut [u8],
+    flip: bool,
+    lut: &crate::color::ColorLut,
+) {
+    assert_eq!(src.len(), 960 * 360 * 4);
+    assert_eq!(clean.len(), src.len());
+    assert_eq!(packet.len(), LENGTH);
+    for (y, (a, b)) in src
+        .as_chunks::<7680>()
+        .0
+        .iter()
+        .zip(clean.as_chunks::<7680>().0)
+        .enumerate()
+    {
+        if a == b {
+            continue;
+        }
+        let row = if flip { y } else { 179 - y };
+        for base in (0..960).step_by(16) {
+            let offset = base * 4;
+            if a[offset..offset + 64] == b[offset..offset + 64]
+                && a[offset + 3840..offset + 3904] == b[offset + 3840..offset + 3904]
+            {
+                continue;
+            }
+            for x in base..base + 16 {
+                let start = 4 * x;
+                if a[start..start + 4] == b[start..start + 4]
+                    && a[start + 3840..start + 3844] == b[start + 3840..start + 3844]
+                {
+                    continue;
+                }
+                let col = if flip { 959 - x } else { x };
+                let off = 8 + 720 * col + 4 * row;
+                let (p, q) = if flip {
+                    (&a[start..], &a[start + 3840..])
+                } else {
+                    (&a[start + 3840..], &a[start..])
+                };
+                let value = if lut.identity {
+                    pair(p, q)
+                } else {
+                    pair_calibrated(p, q, lut)
+                };
+                packet[off..off + 4].copy_from_slice(&value);
+            }
+        }
+    }
+}
+
+#[test]
+fn changed_pairs_match_full_frames() {
+    let mut result = vec![0; LENGTH];
+    let mut expected = vec![0; LENGTH];
+    for id in [18, 19, 14, 16, 17, 12] {
+        let base = crate::canvas::Canvas::frame(0x28313a);
+        let mut scene = crate::canvas::Canvas::frame(0x28313a);
+        crate::effects::draw(&mut scene, id, 1.55, 100, 22.);
+        for flip in [false, true] {
+            for (_, profile) in crate::color::PRESETS {
+                pack_calibrated(base.bytes(), &mut result, flip, profile);
+                pack_calibrated(scene.bytes(), &mut expected, flip, profile);
+                patch_effects(
+                    scene.bytes(),
+                    base.bytes(),
+                    &mut result,
+                    flip,
+                    &crate::color::ColorLut::from_profile(profile),
+                );
+                assert!(result == expected, "theme {id} flip {flip} {profile:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn changing_live_data_never_leaves_old_colors() {
+    use crate::{
+        canvas::Canvas,
+        color::{ColorLut, PRESETS},
+        skins::{Renderer, Theme},
+        stats::{Stats, Time},
+    };
+    let r = Renderer::new(Theme {
+        id: 18,
+        light: 80,
+        ..Default::default()
+    });
+    let mut initial = Canvas::frame(0);
+    let mut next = Canvas::frame(0);
+    let mut changed = vec![0; LENGTH];
+    let mut expected = vec![0; LENGTH];
+    for flip in [false, true] {
+        let color = PRESETS[4].1;
+        let lut = ColorLut::from_profile(color);
+        r.render(&mut initial, Stats::default(), Time::default());
+        pack_calibrated(initial.bytes(), &mut changed, flip, color);
+        for second in 0..10 {
+            let time = Time {
+                second,
+                ..Default::default()
+            };
+            let data = Stats {
+                cpu: Some(9 * second as u32),
+                ..Default::default()
+            };
+            r.render(&mut next, data, time);
+            patch_effects(next.bytes(), initial.bytes(), &mut changed, flip, &lut);
+            pack_calibrated(next.bytes(), &mut expected, flip, color);
+            assert!(changed == expected);
+            std::mem::swap(&mut initial, &mut next);
+        }
+    }
+}
+
+// Process four neighboring columns together, using the same integer BT.601
+// coefficients as pair(). SSE2 is part of the Windows x64 baseline.
+#[cfg(target_arch = "x86_64")]
+fn pack_standard<const FLIP: bool>(src: &[u8], dst: &mut [u8]) {
+    use std::arch::x86_64::*;
+    let rows = src.as_chunks::<3840>().0;
+    let columns = dst.as_chunks_mut::<2880>().0;
+    assert_eq!((rows.len(), columns.len()), (360, 240));
+    // Each _mm_loadu reads exactly four RGBA pixels from a bounded 16-byte block.
+    unsafe {
+        let mask = _mm_set1_epi32(0x00ff00ff);
+        let dot = |rb, g, r: i16, green: i16, b: i16, bias: i32| {
+            let rbk = _mm_set1_epi32(((b as i32) << 16) | i32::from(r as u16));
+            _mm_add_epi32(
+                _mm_add_epi32(
+                    _mm_madd_epi16(rb, rbk),
+                    _mm_madd_epi16(g, _mm_set1_epi32(i32::from(green as u16))),
+                ),
+                _mm_set1_epi32(bias),
+            )
+        };
+        for (block, out) in columns.iter_mut().enumerate() {
+            let x = if FLIP { 239 - block } else { block };
+            for (i, pair_rows) in rows.as_chunks::<2>().0.iter().enumerate() {
+                let load = |row: &[u8; 3840]| {
+                    let p = _mm_loadu_si128(row.as_chunks::<16>().0[x].as_ptr().cast());
+                    (
+                        _mm_and_si128(p, mask),
+                        _mm_and_si128(_mm_srli_epi32::<8>(p), _mm_set1_epi32(255)),
+                    )
+                };
+                let (rb0, g0) = load(&pair_rows[usize::from(!FLIP)]);
+                let (rb1, g1) = load(&pair_rows[usize::from(FLIP)]);
+                let rb = _mm_add_epi32(rb0, rb1);
+                let g = _mm_add_epi32(g0, g1);
+                let y0 = _mm_and_si128(dot(rb0, g0, 66, 129, 25, 4224), _mm_set1_epi32(0xff00));
+                let y1 = _mm_slli_epi32::<16>(dot(rb1, g1, 66, 129, 25, 4224));
+                let u = _mm_srli_epi32::<9>(dot(rb, g, -38, -74, 112, 65792));
+                let v = _mm_slli_epi32::<16>(_mm_srli_epi32::<9>(dot(rb, g, 112, -94, -18, 65792)));
+                let bytes = _mm_or_si128(
+                    _mm_or_si128(u, y0),
+                    _mm_or_si128(v, _mm_and_si128(y1, _mm_set1_epi32(-16777216))),
+                );
+                let pixels: [[u8; 4]; 4] = std::mem::transmute(bytes);
+                let offset = if FLIP { i * 4 } else { (179 - i) * 4 };
+                for (j, p) in pixels.iter().enumerate() {
+                    let start = offset + 720 * if FLIP { 3 - j } else { j };
+                    out[start..start + 4].copy_from_slice(p);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn packed_columns_are_byte_identical_to_scalar() {
+    let mut seed = 512u32;
+    let pixels: Vec<_> = (0..960 * 360 * 4)
+        .map(|_| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as u8
+        })
+        .collect();
+    let mut output = vec![0; LENGTH];
+    for flip in [false, true] {
+        pack(&pixels, &mut output, flip);
+        for x in 0..960 {
+            for y in 0..180 {
+                let a = if flip {
+                    2 * y * 960 + 959 - x
+                } else {
+                    (359 - 2 * y) * 960 + x
+                };
+                let b = if flip { a + 960 } else { a - 960 };
+                let off = 8 + x * 720 + y * 4;
+                assert_eq!(
+                    output[off..off + 4],
+                    pair(&pixels[a * 4..], &pixels[b * 4..])
+                );
+            }
         }
     }
 }

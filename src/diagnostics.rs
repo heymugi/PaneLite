@@ -64,17 +64,25 @@ fn preview(path: &Path, out: &mut fs::File) -> Result<()> {
     writeln!(out, "本机采样 {s:?} {t:?}")?;
     let mut e = Editor::new();
     e.view = crate::editor::View::Gallery;
-    for &(id, name) in &THEMES {
+    for (id, name) in variants() {
         let mut r = Renderer::new(Theme {
             id,
             art: None,
             desk: Default::default(),
+            mode: Mode::Auto,
             light: 100,
         });
         let mut b = Canvas::frame(0);
         r.history = history;
         r.render(&mut b, s, t);
         b.save(path.join(format!("{name}.png")))?;
+        if matches!(id, 18 | 19) {
+            for &mode in &Mode::choices(id)[1..] {
+                r.theme.mode = mode;
+                r.render(&mut b, s, t);
+                b.save(path.join(format!("{name}-{}.png", mode.label())))?;
+            }
+        }
         if id == crate::panorama::FIRST {
             let mut z = e.hub.get();
             z.stats = s;
@@ -127,6 +135,15 @@ fn cycles() -> Result<u64> {
     Ok(n)
 }
 fn measured(out: &mut fs::File, blocked: bool, motion: bool) -> Result<()> {
+    measure_output(out, blocked, motion, None, false)
+}
+fn measure_output(
+    out: &mut fs::File,
+    blocked: bool,
+    motion: bool,
+    video: Option<Arc<crate::clip::Clip>>,
+    pace: bool,
+) -> Result<()> {
     let h = Hub::new(
         Theme {
             id: crate::panorama::FIRST,
@@ -135,12 +152,30 @@ fn measured(out: &mut fs::File, blocked: bool, motion: bool) -> Result<()> {
         },
         false,
     );
-    h.change(|s| s.motion = motion);
-    writeln!(
-        out,
-        "一屏总览 · 1 秒采样 · 动效 {} · 不启动管理员助手",
-        if motion { "开" } else { "关" }
-    )?;
+    h.change(|s| {
+        s.motion = motion;
+        s.theme.art = video.as_ref().map(|c| c.poster());
+        s.clip = video;
+        if pace {
+            s.theme.id = 18;
+            s.interval = 2;
+            s.color = crate::color::PRESETS[4].1;
+        }
+    });
+    if pace {
+        let period = Mode::Auto.resolve(18, Time::now());
+        writeln!(
+            out,
+            "莫兰迪 · 右窗 / {}（开始时） / 2 秒采样 / 通透增强 / 动效开启",
+            period.label()
+        )?;
+    } else {
+        writeln!(
+            out,
+            "一屏总览 · 1 秒采样 · 动效 {} · 不启动管理员助手",
+            if motion { "开" } else { "关" }
+        )?;
+    }
     let m = Arc::new(Mutex::new(Measurements {
         blocked,
         ..Measurements::default()
@@ -174,6 +209,23 @@ fn measured(out: &mut fs::File, blocked: bool, motion: bool) -> Result<()> {
         j.join().map_err(|_| anyhow::anyhow!("模拟线程错误"))?;
     }
     let z = m.lock().unwrap();
+    if pace {
+        let mut gaps = z
+            .frames
+            .windows(2)
+            .skip(1)
+            .map(|p| (p[1] - p[0]).as_secs_f64() * 1000.)
+            .collect::<Vec<_>>();
+        gaps.sort_by(f64::total_cmp);
+        ensure!(!gaps.is_empty(), "没有帧间隔数据");
+        writeln!(
+            out,
+            "模拟写帧间隔 P50 {:.1} ms / P95 {:.1} ms / 最大 {:.1} ms（跳过首个采样间隔）",
+            gaps[gaps.len() / 2],
+            gaps[gaps.len() * 95 / 100],
+            gaps.last().unwrap()
+        )?;
+    }
     let s = h.get();
     let max = z.gaps.iter().copied().fold(0., f64::max);
     writeln!(
@@ -231,11 +283,12 @@ fn frames(out: &mut fs::File) -> Result<()> {
     let t = Time::now();
     let mut buf = vec![0; LENGTH];
     let mut b = Canvas::frame(0);
-    for &(id, name) in &THEMES {
+    for (id, name) in variants() {
         let mut r = Renderer::new(Theme {
             id,
             art: None,
             desk: Default::default(),
+            mode: Mode::Auto,
             light: 100,
         });
         let mut times = Vec::new();
@@ -269,6 +322,7 @@ pub fn run(cmd: &str, path: &Path) -> Result<()> {
     let mut out = fs::File::create(path.join(format!("{}.txt", cmd.trim_start_matches('-'))))?;
     let res = (|| -> Result<()> {
         match cmd {
+            "--tray-check" => tray_check(&mut out)?,
             "--service-check" => crate::thermal::service_check(&mut out)?,
             "--resident-check" => resident_check(path, &mut out)?,
             "--sensor-test" => {
@@ -281,11 +335,79 @@ pub fn run(cmd: &str, path: &Path) -> Result<()> {
             }
             "--preview" => preview(path, &mut out)?,
             "--bench" => measured(&mut out, false, true)?,
+            "--pace" => measure_output(&mut out, false, true, None, true)?,
+            "--clip-bench" => {
+                let clip = Arc::new(crate::clip::Clip::decode(&path.join("loop.mp4"))?);
+                writeln!(out, "MP4 实际解码 {} 帧，每秒最多 6 帧，静音。", clip.len())?;
+                let theme = Theme {
+                    id: 9,
+                    light: 100,
+                    art: Some(clip.poster()),
+                    ..Default::default()
+                };
+                let mut frame = Canvas::frame(0);
+                Renderer::for_clip(theme).draw_clip(
+                    &mut frame,
+                    &clip,
+                    0,
+                    crate::motion::Motion::still(Stats::default()),
+                    Time::now(),
+                );
+                frame.save(path.join("video.png"))?;
+                drop(frame);
+                measure_output(&mut out, false, true, Some(clip), false)?;
+            }
+            "--touch-preview" => {
+                use crate::touch::{Overlay, Page};
+                let mut e = Editor::new();
+                e.view = crate::editor::View::Touch;
+                for (name, page) in [
+                    ("controls", Page::Controls),
+                    ("calibrate", Page::Calibrate(0)),
+                    ("power", Page::Power),
+                    ("confirm", Page::Hold(2)),
+                ] {
+                    let mut frame = Canvas::frame(0);
+                    let overlay = Overlay {
+                        page,
+                        levels: crate::audio::Levels {
+                            volume: Some(62),
+                            speaker: Some(false),
+                            mic: Some(true),
+                        },
+                        percent: 45,
+                        ..Default::default()
+                    };
+                    crate::touch_ui::panel(&mut frame, overlay, 100);
+                    frame.save(path.join(format!("{name}.png")))?;
+                    if page == Page::Controls {
+                        e.touch_action(crate::editor::Action::TouchControls);
+                        e.hub.change(|s| s.preview = Some(frame));
+                        e.paint_scaled(1168, 668);
+                        e.canvas.as_ref().unwrap().save(path.join("desktop.png"))?;
+                    }
+                }
+                writeln!(out, "触控页面离线渲染完成，未读取或操作设备。")?;
+            }
             "--eco" => measured(&mut out, false, false)?,
-            "--motion" => animation(path, &mut out)?,
+            "--motion" | "--effects-demo" => animation(path, &mut out, cmd == "--effects-demo")?,
             "--stress" => measured(&mut out, true, true)?,
             "--frames" => frames(&mut out)?,
             "--hwinfo-dump" => crate::external::dump_sm2(&mut out)?,
+            "--touch-check" => {
+                crate::touch_hid::probe()?;
+                writeln!(
+                    out,
+                    "374A:A401 与控制器配对、共享只读打开、5 组模拟报告解码通过。未接收手势，未发 Feature 或推屏。"
+                )?;
+                let state = crate::audio::apply(crate::audio::Request::Read)?;
+                writeln!(
+                    out,
+                    "默认输出可用：{}，默认麦克风可用：{}。未修改音频设置。",
+                    state.volume.is_some(),
+                    state.mic.is_some()
+                )?;
+            }
             "--identify" => {
                 device::check_model()?;
                 writeln!(
@@ -320,7 +442,65 @@ pub fn run(cmd: &str, path: &Path) -> Result<()> {
     res
 }
 
-fn animation(path: &Path, out: &mut fs::File) -> Result<()> {
+// Exercise the real renderer and the editor's hide/prepare handoff in isolation.
+// No desktop window, tray icon, sensor threads, USB output or preferences.
+fn tray_check(out: &mut fs::File) -> Result<()> {
+    use crate::editor::View;
+    let mut e = Editor::new();
+    e.hide();
+    let hub = e.hub.clone();
+    let worker = thread::spawn(move || hub.render());
+    let result = (|| -> Result<()> {
+        writeln!(
+            out,
+            "离线托盘恢复 · 1752×1002 · 只启动绘制线程，不含窗口合成耗时"
+        )?;
+        for view in [View::Touch, View::Gallery] {
+            e.view = view;
+            let mut times = Vec::new();
+            let mut hidden = Vec::new();
+            for pass in 0..=12 {
+                let start = Instant::now();
+                e.begin_restore();
+                while !e.prepare_restore(Some((1752, 1002))) {
+                    ensure!(start.elapsed() < D::from_secs(5), "预览帧超时");
+                    thread::sleep(D::from_millis(1));
+                }
+                let ms = start.elapsed().as_secs_f64() * 1000.;
+                ensure!(
+                    e.surface_size() == (1752, 1002)
+                        && e.bgra.len() == 1752 * 1002 * 4
+                        && e.hub.get().preview.is_some(),
+                    "首帧不完整"
+                );
+                e.hide();
+                ensure!(e.desktop_buffers_released(), "托盘状态仍保留桌面画面");
+                let drawn = e.hub.get().drawn;
+                thread::sleep(D::from_millis(80));
+                ensure!(e.hub.get().drawn == drawn, "隐藏且未推屏时仍在绘制");
+                if pass != 0 {
+                    times.push(ms);
+                    hidden.push(process()?.2);
+                }
+            }
+            times.sort_by(f64::total_cmp);
+            writeln!(
+                out,
+                "{view:?} · 预热后 12 次 · 首帧中位数 {:.2} ms，最大 {:.2} ms · 隐藏后私有内存首轮 {:.2} MiB，末轮 {:.2} MiB · 每轮已释放画布、BGRA、缩略图和预览，隐藏后无新增绘制",
+                (times[5] + times[6]) * 0.5,
+                times[11],
+                hidden[0],
+                hidden[11]
+            )?;
+        }
+        Ok(())
+    })();
+    e.hub.stop();
+    worker.join().map_err(|_| anyhow::anyhow!("绘制线程异常"))?;
+    result
+}
+
+fn animation(path: &Path, out: &mut fs::File, effects: bool) -> Result<()> {
     use crate::motion::{FRAME_MS, Motion, SPAN_MS};
     let mut b = Canvas::frame(0);
     let mut r = Renderer::new(Theme {
@@ -328,6 +508,7 @@ fn animation(path: &Path, out: &mut fs::File) -> Result<()> {
         light: 100,
         art: None,
         desk: Default::default(),
+        mode: Mode::Auto,
     });
     let samples = [
         (14, 31, 42, 48),
@@ -409,6 +590,70 @@ fn animation(path: &Path, out: &mut fs::File) -> Result<()> {
             gpu: Some(gpu),
             ..Stats::default()
         });
+    }
+    if effects {
+        use crate::effects::FPS;
+        let mut history = r.history;
+        let ids: Vec<_> = variants()
+            .map(|(id, _)| id)
+            .filter(|&id| crate::effects::supported(id))
+            .collect();
+        let count = ids.len();
+        let seconds = 4;
+        let mut enc = png::Encoder::new(
+            std::io::BufWriter::new(fs::File::create(path.join("effects.png"))?),
+            960,
+            360,
+        );
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.set_compression(png::Compression::Fast);
+        enc.set_animated((count as u64 * FPS * seconds) as u32, 0)?;
+        let mut w = enc.write_header()?;
+        w.set_frame_delay(1, FPS as u16)?;
+        for (i, id) in ids.into_iter().enumerate() {
+            let mut scene = Renderer::new(Theme {
+                id,
+                light: 100,
+                ..Default::default()
+            });
+            for frame in 0..seconds * FPS {
+                let sec = frame / FPS;
+                let index = (i * 2 + sec as usize / 2) % data.len();
+                if frame % (2 * FPS) == 0 {
+                    history.append(data[index]);
+                    scene.history = history
+                }
+                let time = Time {
+                    hour: 19,
+                    minute: 36,
+                    second: 11 + (i as u64 * seconds + sec) as u16,
+                    day: 30,
+                    month: 12,
+                    weekday: 1,
+                };
+                let state = Motion::at(
+                    data[(index + data.len() - 1) % data.len()],
+                    data[index],
+                    frame % (2 * FPS) * 1000 / FPS,
+                );
+                scene.animate(&mut b, state, time);
+                crate::effects::draw(
+                    &mut b,
+                    id,
+                    frame as f32 / FPS as f32,
+                    100,
+                    Mode::Auto.hour(time),
+                );
+                if frame == FPS {
+                    b.save(path.join(format!("effect-{id}.png")))?;
+                }
+                w.write_image_data(b.bytes())?;
+            }
+        }
+        w.finish()?;
+        writeln!(out, "{count} 种画面特效 / 模拟负载 / 960×360 / {FPS} fps")?;
+        return Ok(());
     }
     let frames = (SPAN_MS / FRAME_MS) * data.len() as u64;
     let mut e = png::Encoder::new(
@@ -559,7 +804,7 @@ fn resident_check(path: &Path, out: &mut fs::File) -> Result<()> {
         .unwrap()
         .save(path.join("副屏色彩校准.png"))?;
     let h = e.hub.clone();
-    e.show(false);
+    e.hide();
     let measurements = Arc::new(Mutex::new(Measurements::default()));
     let jobs = h.start(Some(measurements.clone()));
     let wait = |condition: fn(&State) -> bool| -> Result<()> {

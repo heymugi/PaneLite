@@ -326,6 +326,32 @@ fn draw_slot_bar(
     }
 }
 
+pub fn draw_dial_transition(
+    b: &mut Canvas,
+    t: Time,
+    m: Motion,
+    history: &History,
+    tones: crate::transition::Tones,
+) {
+    let day = DIAL_STONE;
+    let night = DIAL_OBSIDIAN;
+    let p = if tones.dark() { night } else { day };
+    let palette = DialPalette {
+        ink: tones.ink(p.ink),
+        body: tones.ink(p.body),
+        sub: tones.ink(p.sub),
+        faint: tones.ink(p.faint),
+        cpu_col: tones.ink(p.cpu_col),
+        pointer: tones.ink(p.pointer),
+        gpu_col: tones.contrast(p.gpu_col, 0x38230d, 0xffe9bf),
+        accent: tones.accent(p.accent),
+        slot_bg: tones.surface(day.slot_bg, night.slot_bg),
+        slot_hi: tones.surface(day.slot_hi, night.slot_hi),
+        ..p
+    };
+    draw_dial_luxury(b, m.values(), t, m, history, palette);
+}
+
 fn draw_dial_luxury(
     b: &mut Canvas,
     s: Stats,
@@ -2213,16 +2239,7 @@ fn draw_morandi_oatmeal(b: &mut Canvas, s: Stats, t: Time, m: Motion, history: &
         }
     }
 
-    // ---- 卡 4：右侧手绘像素日落窗景中文日期 + 大像素时钟 + DRAM / I/O / NET ----
-    let date_cn = format!(
-        "{:02}月{:02}日 星期{}",
-        t.month,
-        t.day,
-        weekday_cn(t.weekday)
-    );
-    b.text_pixel(&date_cn, 651, 39, 16, SIMSUN, 0x5e7286, -1);
-    b.text_pixel(&date_cn, 650, 38, 16, SIMSUN, 0xfcf8f0, -1);
-
+    // ---- 卡 4：右窗日期随窗景绘制，时钟始终采用真实本机时间。 ----
     let clk = format!("{:02}:{:02}:{:02}", t.hour, t.minute, t.second);
     draw_px_hero(b, &clk, 782, 160, 3, INK, Some(INK_SH), Some(INK_HI), 0, 1);
 

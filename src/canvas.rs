@@ -4,8 +4,8 @@ use tiny_skia::*;
 use windows_sys::Win32::Graphics::Gdi as g;
 
 pub const UI: &str = "Microsoft YaHei UI";
+pub const UI_LIGHT: &str = "Segoe UI Light";
 pub const NUM: &str = "Segoe UI";
-pub const LIGHT: &str = "Segoe UI Light";
 pub const GEOM: &str = "Century Gothic";
 pub const SERIF: &str = "Georgia";
 pub const SERIF_SC: &str = "Noto Serif SC";
@@ -82,7 +82,7 @@ impl Canvas {
             if cache.len() > 160 {
                 cache.clear();
             }
-            let key = (s.to_owned(), face, size, 0i32);
+            let key = (s.to_owned(), face, size, 0i32, false);
             let m = cache.entry(key).or_insert_with(|| px_mask(s, face, size));
             let x = x - m.w * (align + 1) / 2;
             let y = y - m.h / 2;
@@ -264,7 +264,37 @@ impl Canvas {
         c: Ink,
         align: i32,
     ) -> i32 {
-        self.ink(s, x, y, size, face, weight, c, align, 255, None)
+        self.ink(s, x, y, size, face, weight, false, c, align, 255, None)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn text_alpha(
+        &mut self,
+        s: &str,
+        x: i32,
+        y: i32,
+        size: i32,
+        face: &'static str,
+        weight: i32,
+        c: Ink,
+        align: i32,
+        opacity: u32,
+    ) -> i32 {
+        self.ink(s, x, y, size, face, weight, false, c, align, opacity, None)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn text_italic_alpha(
+        &mut self,
+        s: &str,
+        x: i32,
+        y: i32,
+        size: i32,
+        face: &'static str,
+        weight: i32,
+        c: Ink,
+        align: i32,
+        opacity: u32,
+    ) -> i32 {
+        self.ink(s, x, y, size, face, weight, true, c, align, opacity, None)
     }
     /// Small changes slide vertically through a fixed aperture. Larger changes count through
     /// the eased samples. Units and labels never move with the digits.
@@ -315,6 +345,7 @@ impl Canvas {
                 size,
                 face,
                 weight,
+                false,
                 c,
                 align,
                 (255. * (1. - m.t)) as u32,
@@ -327,6 +358,7 @@ impl Canvas {
                 size,
                 face,
                 weight,
+                false,
                 c,
                 align,
                 (255. * m.t) as u32,
@@ -354,6 +386,7 @@ impl Canvas {
         size: i32,
         face: &'static str,
         weight: i32,
+        italic: bool,
         c: Ink,
         align: i32,
         opacity: u32,
@@ -366,10 +399,10 @@ impl Canvas {
             if cache.len() > 320 {
                 cache.clear();
             }
-            let key = (s.to_owned(), face, size, weight);
+            let key = (s.to_owned(), face, size, weight, italic);
             let m = cache
                 .entry(key)
-                .or_insert_with(|| mask(s, face, size, weight));
+                .or_insert_with(|| mask(s, face, size, weight, italic));
             let x = x - m.w * (align + 1) / 2;
             let y = y - m.h / 2;
             let w = self.0.width() as i32;
@@ -477,7 +510,7 @@ struct CtMask {
     center_y: i32,
     rgb: Vec<u8>,
 }
-type Masks = HashMap<(String, &'static str, i32, i32), Mask>;
+type Masks = HashMap<(String, &'static str, i32, i32, bool), Mask>;
 type CtMasks = HashMap<(String, &'static str, i32, i32), CtMask>;
 thread_local! {
     static CACHE: RefCell<Masks> = RefCell::new(HashMap::new());
@@ -663,7 +696,7 @@ fn ct_mask(s: &str, face: &str, px_size: i32, weight: i32) -> CtMask {
         m
     }
 }
-fn mask(s: &str, face: &str, size: i32, weight: i32) -> Mask {
+fn mask(s: &str, face: &str, size: i32, weight: i32, italic: bool) -> Mask {
     let name: Vec<u16> = face.encode_utf16().chain([0]).collect();
     let txt: Vec<u16> = s.encode_utf16().collect();
     // 内存 DIB 只在 GdiFlush 后读取，并在销毁 DC 前恢复原对象。
@@ -675,7 +708,7 @@ fn mask(s: &str, face: &str, size: i32, weight: i32) -> Mask {
             0,
             0,
             weight,
-            0,
+            u32::from(italic),
             0,
             0,
             g::DEFAULT_CHARSET as u32,

@@ -58,12 +58,12 @@ impl Stats {
                 core, rpm, fan, mem_clock, mem_busy, ram, ram_used, ram_total, ram_speed, vram,
                 vram_total, rx, tx, disk_read, disk_write
             ),
-            1 | 3 => show!(
+            1 => show!(
                 cpu, cpu_mhz, cpu_temp, cpu_w, p_load, e_load, p_mhz, e_mhz, gpu, temp, power,
                 core, rpm, fan, mem_clock, mem_busy, ram, ram_used, ram_total, ram_speed, vram,
                 vram_used, vram_total, rx, tx, disk_read, disk_write
             ),
-            12..=19 => show!(
+            12..=24 => show!(
                 cpu, cpu_mhz, cpu_temp, cpu_w, p_load, e_load, p_mhz, e_mhz, gpu, temp, power,
                 core, rpm, fan, mem_clock, mem_busy, ram, ram_used, ram_total, vram, vram_used,
                 vram_total, rx, tx, disk_read, disk_write
@@ -75,7 +75,7 @@ impl Stats {
             ),
             _ => unreachable!("invalid theme"),
         }
-        if matches!(id, 0 | 1 | 12..=19) {
+        if matches!(id, 0 | 1 | 12..=24) {
             s.cooling.cpu_fan = self.cooling.cpu_fan;
         }
         s

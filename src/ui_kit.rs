@@ -143,15 +143,29 @@ pub struct Ui<'a> {
     pub b: &'a mut Canvas,
     pub s: f32,
     pub p: Palette,
+    dx: f32,
+    dy: f32,
 }
 
 impl<'a> Ui<'a> {
     pub fn new(b: &'a mut Canvas, scale: f32, light: bool) -> Self {
         Self {
             b,
-            s: scale.max(0.5),
+            s: scale,
             p: palette(light),
+            dx: 0.,
+            dy: 0.,
         }
+    }
+    pub fn origin(&mut self, (x, y): (i32, i32)) {
+        self.dx = x as f32;
+        self.dy = y as f32;
+    }
+    fn x(&self, x: f32) -> f32 {
+        self.px(self.dx + x)
+    }
+    fn y(&self, y: f32) -> f32 {
+        self.px(self.dy + y)
     }
     #[inline]
     pub fn px(&self, v: f32) -> f32 {
@@ -172,7 +186,7 @@ impl<'a> Ui<'a> {
         Color::from_rgba8(r, g, b, alpha)
     }
     fn rpath(&self, x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
-        let (x, y, w, h) = (self.px(x), self.px(y), self.px(w), self.px(h));
+        let (x, y, w, h) = (self.x(x), self.y(y), self.px(w), self.px(h));
         let r = self.px(r).min(w * 0.5).min(h * 0.5).max(0.);
         let (a, z) = (x + w, y + h);
         let d = r * 0.448;
@@ -190,20 +204,27 @@ impl<'a> Ui<'a> {
         p.finish()
     }
     pub fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, c: Ink) {
-        let (px, py) = ((x * self.s).round() as i32, (y * self.s).round() as i32);
+        let (px, py) = (self.x(x).round() as i32, self.y(y).round() as i32);
         let (pw, ph) = (
-            ((x + w) * self.s).round() as i32 - px,
-            ((y + h) * self.s).round() as i32 - py,
+            self.x(x + w).round() as i32 - px,
+            self.y(y + h).round() as i32 - py,
         );
         if pw > 0 && ph > 0 {
             self.b.rect(px, py, pw, ph, c);
         }
     }
     /// 主工作区背景：支持深空暗色与米白亮色双模式氛围渐变。
-    pub fn backdrop(&mut self) {
+    pub fn backdrop(&mut self, e: &Editor) {
         let p = self.p;
-        self.rect(212., 0., 956., 668., p.main_bg);
-        if let Some(path) = self.rpath(212., 0., 956., 240., 0.)
+        let width = self.b.0.width() as f32 / self.s - 212.;
+        self.rect(
+            212.,
+            0.,
+            width,
+            self.b.0.height() as f32 / self.s,
+            p.main_bg,
+        );
+        if let Some(path) = self.rpath(212., 0., width, 240., 0.)
             && let Some(shader) = LinearGradient::new(
                 Point::from_xy(self.px(500.), 0.),
                 Point::from_xy(self.px(500.), self.px(240.)),
@@ -228,20 +249,27 @@ impl<'a> Ui<'a> {
                 None,
             );
         }
+        draw_sidebar(e, self);
+        self.hline(212., 54., width, p.border);
+        tray_button(e, self);
+    }
+    pub fn footer(&mut self, e: &Editor) {
+        self.origin(e.layout.bottom());
+        self.hline(212., 616., (e.layout.width - 212) as f32, self.p.border);
     }
     pub fn hline(&mut self, x: f32, y: f32, w: f32, c: Ink) {
-        let px = (x * self.s).round() as i32;
-        let py = (y * self.s).round() as i32;
-        let pw = ((x + w) * self.s).round() as i32 - px;
+        let px = self.x(x).round() as i32;
+        let py = self.y(y).round() as i32;
+        let pw = self.x(x + w).round() as i32 - px;
         let thick = (self.s.round() as i32).max(1);
         if pw > 0 {
             self.b.rect(px, py, pw, thick, c);
         }
     }
     pub fn vline(&mut self, x: f32, y: f32, h: f32, c: Ink) {
-        let px = (x * self.s).round() as i32;
-        let py = (y * self.s).round() as i32;
-        let ph = ((y + h) * self.s).round() as i32 - py;
+        let px = self.x(x).round() as i32;
+        let py = self.y(y).round() as i32;
+        let ph = self.y(y + h).round() as i32 - py;
         let thick = (self.s.round() as i32).max(1);
         if ph > 0 {
             self.b.rect(px, py, thick, ph, c);
@@ -262,8 +290,8 @@ impl<'a> Ui<'a> {
     pub fn fill_round_vgrad(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, top: Ink, bot: Ink) {
         if let Some(p) = self.rpath(x, y, w, h, r)
             && let Some(shader) = LinearGradient::new(
-                Point::from_xy(self.px(x), self.px(y)),
-                Point::from_xy(self.px(x), self.px(y + h)),
+                Point::from_xy(self.x(x), self.y(y)),
+                Point::from_xy(self.x(x), self.y(y + h)),
                 vec![
                     GradientStop::new(0.0, Self::color(top, 255)),
                     GradientStop::new(1.0, Self::color(bot, 255)),
@@ -294,8 +322,8 @@ impl<'a> Ui<'a> {
     ) {
         if let Some(p) = self.rpath(x, y, w, h, r)
             && let Some(shader) = LinearGradient::new(
-                Point::from_xy(self.px(x), self.px(y)),
-                Point::from_xy(self.px(x + w), self.px(y)),
+                Point::from_xy(self.x(x), self.y(y)),
+                Point::from_xy(self.x(x + w), self.y(y)),
                 vec![
                     GradientStop::new(0.0, Self::color(left, 255)),
                     GradientStop::new(1.0, Self::color(right, 255)),
@@ -343,14 +371,14 @@ impl<'a> Ui<'a> {
         self.hline(x + r, y + 1., (w - r * 2.).max(0.), p.border_light);
     }
     pub fn disk(&mut self, cx: f32, cy: f32, r: f32, c: Ink) {
-        self.b.disk(self.px(cx), self.px(cy), self.px(r), c);
+        self.b.disk(self.x(cx), self.y(cy), self.px(r), c);
     }
     pub fn line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, w: f32, c: Ink) {
         self.b.line(
-            self.px(x0),
-            self.px(y0),
-            self.px(x1),
-            self.px(y1),
+            self.x(x0),
+            self.y(y0),
+            self.x(x1),
+            self.y(y1),
             (w * self.s).max(1.0),
             c,
         );
@@ -368,10 +396,23 @@ impl<'a> Ui<'a> {
         align: i32,
     ) -> i32 {
         let px_size = (size * self.s).round().max(9.) as i32;
+        // Tiny CJK bitmap strikes lose strokes at compact window sizes.
+        if px_size < 13 && !s.is_ascii() {
+            return self.b.text(
+                s,
+                self.x(x).round() as i32,
+                self.y(y).round() as i32,
+                px_size.max(10),
+                face,
+                weight,
+                c,
+                align,
+            );
+        }
         self.b.text_crisp(
             s,
-            self.px(x).round() as i32,
-            self.px(y).round() as i32,
+            self.x(x).round() as i32,
+            self.y(y).round() as i32,
             px_size,
             face,
             weight,
@@ -395,6 +436,10 @@ impl<'a> Ui<'a> {
     pub fn icon(&mut self, kind: Action, cx: f32, cy: f32, c: Ink) {
         let bg = self.p.sidebar_bg;
         match kind {
+            TouchPage => {
+                self.stroke_round(cx - 6., cy - 5., 12., 10., 3., 1.2, c);
+                self.disk(cx, cy, 2.3, c);
+            }
             Home => {
                 self.stroke_round(cx - 4.2, cy - 4.2, 8.4, 8.4, 1.8, 1.2, c);
                 self.fill_round(cx - 1.8, cy - 1.8, 3.6, 3.6, 0.8, c);
@@ -440,7 +485,8 @@ impl<'a> Ui<'a> {
 }
 
 /// 顶栏右侧：明暗外观切换按钮（x=962..1038） + 收至托盘按钮（x=1046..1146）。
-pub fn tray_button(e: &Editor, u: &mut Ui<'_>) {
+fn tray_button(e: &Editor, u: &mut Ui<'_>) {
+    u.origin(e.layout.right());
     let p = u.p;
     // 1) 亮色（米白）/ 深色 模式切换按钮
     {
@@ -500,10 +546,11 @@ pub fn tray_button(e: &Editor, u: &mut Ui<'_>) {
         if hover { p.border_strong } else { p.border },
     );
     u.text("收至托盘", 1096., 27., 12.5, UI, 500, p.text, 0);
+    u.origin((0, 0));
 }
 
 /// 左侧固定导航栏与底部设备推屏控制卡（x = 0..212）。
-pub fn draw_sidebar(e: &Editor, u: &mut Ui<'_>) {
+fn draw_sidebar(e: &Editor, u: &mut Ui<'_>) {
     let p = u.p;
     let (status, push, waiting, cpu_temp) = {
         let s = e.hub.get();
@@ -511,14 +558,15 @@ pub fn draw_sidebar(e: &Editor, u: &mut Ui<'_>) {
     };
     let live = push && !waiting && status == "正在推屏";
 
-    u.rect(0., 0., 212., 668., p.sidebar_bg);
-    u.vline(212., 0., 668., p.border);
+    let height = u.b.0.height() as f32 / u.s;
+    u.rect(0., 0., 212., height, p.sidebar_bg);
+    u.vline(212., 0., height, p.border);
 
     // 品牌头
     u.brand_mark(20., 20.);
     u.text("PaneLite", 58., 29., 15., UI, 600, p.text, -1);
     u.text(
-        concat!("高性能屏显 · v", env!("CARGO_PKG_VERSION")),
+        concat!("v", env!("CARGO_PKG_VERSION")),
         58.,
         46.,
         11.,
@@ -528,7 +576,18 @@ pub fn draw_sidebar(e: &Editor, u: &mut Ui<'_>) {
         -1,
     );
 
-    u.text("工作台", 20., 88., 11., UI, 600, p.text_muted, -1);
+    draw_nav_item(
+        e,
+        u,
+        TouchPage,
+        12.,
+        65.,
+        188.,
+        32.,
+        "触控测试",
+        e.view == View::Touch,
+        Some(if e.touch.ready { p.accent } else { p.brand }),
+    );
     draw_nav_item(
         e,
         u,
@@ -669,6 +728,7 @@ pub fn draw_sidebar(e: &Editor, u: &mut Ui<'_>) {
     }
 
     // 底部设备推屏卡片
+    u.origin(e.layout.bottom());
     u.glass_card(12., 520., 188., 134., 12.);
     let (st_col, st_txt) = if live {
         (p.accent, "正在推屏")
@@ -725,13 +785,14 @@ pub fn draw_sidebar(e: &Editor, u: &mut Ui<'_>) {
         u.fill_round_vgrad(24., 598., 164., 38., 9., top, bot);
         u.stroke_round(24.5, 598.5, 163., 37., 9., 1.0, p.brand_top);
         let mut pb = PathBuilder::new();
-        pb.move_to(u.px(63.), u.px(611.));
-        pb.line_to(u.px(73.), u.px(617.));
-        pb.line_to(u.px(63.), u.px(623.));
+        pb.move_to(u.x(63.), u.y(611.));
+        pb.line_to(u.x(73.), u.y(617.));
+        pb.line_to(u.x(63.), u.y(623.));
         pb.close();
         u.b.fill(pb, 0xffffff);
         u.text("开始推屏", 114., 617., 13.5, UI, 600, 0xffffff, 0);
     }
+    u.origin((0, 0));
 }
 
 #[allow(clippy::too_many_arguments)]

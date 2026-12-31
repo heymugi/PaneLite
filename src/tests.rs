@@ -178,18 +178,19 @@ fn controls_and_render_boundaries() {
         View::Color,
     ] {
         e.view = view;
-        for &(a, x, y, w, h) in e.buttons() {
+        for (a, x, y, w, h) in e.buttons() {
             assert_eq!(e.action_at(x + w / 2, y + h / 2), Some(a));
         }
         assert_eq!(e.action_at(80, 100), None);
     }
     let mut b = Canvas::frame(0);
-    for &(id, _) in &THEMES {
+    for (id, _) in variants() {
         let r = Renderer::new(Theme {
             id,
             light: 100,
             art: None,
             desk: Default::default(),
+            mode: Mode::Auto,
         });
         for s in [
             Stats::default(),
@@ -314,6 +315,7 @@ fn smooth_and_still_have_identical_final_pixels() {
         light: 100,
         art: None,
         desk: Default::default(),
+        mode: Mode::Auto,
     });
     let mut a = Canvas::frame(0);
     let mut b = Canvas::frame(0);

@@ -10,9 +10,24 @@ use std::{
 };
 type D = Duration;
 pub const BEAT: D = D::from_millis(180);
+use crate::effects::{FPS, Phase};
 use crate::motion::{FRAME_MS, Motion, SPAN_MS};
+use crate::transition::{self, PaletteChange};
+struct Layers {
+    clean: Canvas,
+    packet: Vec<u8>,
+}
+impl Layers {
+    fn new() -> Self {
+        Self {
+            clean: Canvas::frame(0),
+            packet: Vec::new(),
+        }
+    }
+}
 #[derive(Default)]
 pub struct Measurements {
+    pub frames: Vec<Instant>,
     pub writes: usize,
     pub beats: Vec<Instant>,
     pub gaps: Vec<f64>,
@@ -23,6 +38,10 @@ pub struct Measurements {
     pub stalled: Option<(Instant, Instant)>,
 }
 pub struct State {
+    pub clip: Option<Arc<crate::clip::Clip>>,
+    pub accents: bool,
+    pub overlay: crate::touch::Overlay,
+    stream_id: u64,
     pub visible: bool,
     pub push: bool,
     pub sleeping: bool,
@@ -56,10 +75,20 @@ pub struct State {
     pub sent: u64,
 }
 impl State {
+    pub fn touch_session(&self) -> Option<u64> {
+        (self.push
+            && !self.parked
+            && !self.sleeping
+            && !self.quit
+            && self.panel.is_some()
+            && self.last_frame.is_some())
+        .then_some(self.stream_id)
+    }
     fn active(&self) -> bool {
         !self.sleeping && (self.visible || (self.push && !self.parked))
     }
     pub fn switch(&mut self, on: bool) {
+        self.overlay = Default::default();
         self.panel = None;
         self.push = on;
         self.parked = false;
@@ -101,6 +130,10 @@ impl Hub {
     pub fn new(theme: Theme, visible: bool) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(State {
+                clip: None,
+                accents: true,
+                overlay: Default::default(),
+                stream_id: 0,
                 visible,
                 push: false,
                 sleeping: false,
@@ -190,6 +223,7 @@ impl Hub {
                 return;
             }
             s.sleeping = sleeping;
+            s.overlay = Default::default();
             s.parked = false;
             s.epoch += 1;
             s.revision += 1;
@@ -278,7 +312,7 @@ impl Hub {
                 generation = cycle;
             }
             let mut data = cpu.read();
-            let want_fan = matches!(id, 0 | 1 | 12..=19) || visible;
+            let want_fan = matches!(id, 0 | 1 | 12..=21) || visible;
             data.cooling = crate::external::read(want_fan);
             self.change(|s| {
                 if s.sleeping || cycle != s.resume_count {
@@ -333,15 +367,34 @@ impl Hub {
             }
         }
     }
-    fn render(&self) {
+    pub(crate) fn render(&self) {
         let mut last: Option<(u64, Stats, Time)> = None;
         let mut last_history = crate::panorama::History::default();
         let mut r: Option<Renderer> = None;
         let mut frame = Canvas::frame(0);
         let mut packet = vec![0; LENGTH];
         let mut next = Instant::now();
+        let origin = next;
+        let mut phase = Phase::default();
+        let mut layers = None;
+        // (kind, player): 1 = rain_glass.pclip, 2 = sunset_drive.pclip
+        let mut live_pclip: Option<(u8, crate::rain_glass::Player)> = None;
         while self.awake() {
-            let (rev, theme, visible, push, flip, color, stats, period, motion, history) = {
+            let (
+                rev,
+                theme,
+                visible,
+                push,
+                flip,
+                color,
+                stats,
+                period,
+                motion,
+                history,
+                overlay,
+                clip,
+                accents,
+            ) = {
                 let s = self.get();
                 let stale = D::from_secs(2 * s.interval + 2);
                 let mut v = s.stats;
@@ -364,48 +417,217 @@ impl Hub {
                     s.interval,
                     s.motion,
                     s.history,
+                    s.overlay,
+                    s.clip.clone(),
+                    s.accents,
                 )
             };
             let now = Instant::now();
             if now < next && last.is_some_and(|(r, _, _)| r == rev) {
                 self.pause(next - now, |s| s.revision == rev && s.active());
+                if !self.get().active() {
+                    live_pclip = None;
+                }
                 continue;
             }
             next = now + D::from_secs(period);
             let time = Time::now();
-            let shifted = tracks_history(theme.id) && last_history != history;
+            let shifted =
+                tracks_history(render_id(theme.id, theme.mode, time)) && last_history != history;
             last_history = history;
             let key = (rev, stats, time);
-            if last == Some(key) && !shifted {
+            let pclip_kind = if motion && overlay.page == crate::touch::Page::Theme {
+                if crate::rain_glass::is_rain(theme.id) {
+                    1
+                } else if crate::sunset_ebony::is_sunset(theme.id) {
+                    2
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            if pclip_kind == 0 {
+                live_pclip = None;
+            } else if live_pclip.as_ref().is_none_or(|(k, _)| *k != pclip_kind) {
+                live_pclip = if pclip_kind == 1 {
+                    crate::rain_glass::Player::open().map(|p| (1, p))
+                } else {
+                    crate::sunset_ebony::open_player().map(|p| (2, p))
+                };
+            }
+            let pclip_live = live_pclip.is_some();
+            let film = clip
+                .as_ref()
+                .filter(|_| motion && overlay.page == crate::touch::Page::Theme);
+            if last.is_some_and(|(r, _, _)| r == rev) && overlay.page != crate::touch::Page::Theme {
                 continue;
             }
-            if r.as_ref().is_none_or(|p| {
-                p.theme.id != theme.id || !same_art(&p.theme, &theme) || p.theme.desk != theme.desk
-            }) {
-                r = Some(Renderer::new(theme.clone()));
+            let particles = accents
+                && motion
+                && crate::effects::supported(theme.id)
+                && overlay.page == crate::touch::Page::Theme
+                && clip.is_none()
+                && !pclip_live;
+            if !particles {
+                layers = None
             }
-            let painter = r.as_mut().unwrap();
-            painter.theme = theme;
-            painter.history = history;
+            if last == Some(key) && !shifted && film.is_none() && !particles && !pclip_live {
+                continue;
+            }
             let from = last
                 .filter(|(id, _, _)| *id == rev)
                 .map_or(stats, |(_, s, _)| s);
             let tween = motion
+                && overlay.page == crate::touch::Page::Theme
                 && (from != stats
                     || shifted && history.moving() && last.is_some_and(|(id, _, _)| id == rev));
-            let start = Instant::now();
+            // Particle motion uses its own frame clock. Sensor sampling remains independent.
+            let start = now;
+            let pclip_fps = live_pclip
+                .as_ref()
+                .map_or(crate::rain_glass::FPS, |(_, p)| p.fps());
+            let slots = if particles {
+                FPS * period
+            } else if pclip_live {
+                pclip_fps * period
+            } else if film.is_some() {
+                crate::clip_format::FPS as u64
+            } else if tween {
+                SPAN_MS / FRAME_MS
+            } else {
+                1
+            };
+            let span = period * 1000;
+            let mut slot = 0;
+            let mut cached = None;
+            let mut palette_change: Option<PaletteChange> = None;
+            let lut = (particles && push).then(|| crate::color::ColorLut::from_profile(color));
             // Use elapsed time, not a frame counter. Missed intermediate frames are never replayed.
             loop {
-                let elapsed = start.elapsed().as_millis() as u64;
-                let done = !tween || elapsed >= SPAN_MS;
-                let state = if done {
+                let done = slot + 1 >= slots;
+                let state = if !tween || done {
                     Motion::still(stats)
+                } else if particles || pclip_live {
+                    Motion::at(
+                        from,
+                        stats,
+                        (slot + 1) * 1000 / if pclip_live { pclip_fps } else { FPS },
+                    )
                 } else {
-                    Motion::at(from, stats, elapsed)
+                    Motion::at(from, stats, SPAN_MS * (slot + 1) / slots)
                 };
-                if done || elapsed > 0 {
-                    painter.animate(&mut frame, state, time);
-                    if push {
+                let mut palette_change_elapsed = D::ZERO;
+                {
+                    let time = if slot == 0 && palette_change.is_none() {
+                        time
+                    } else {
+                        Time::now()
+                    };
+                    // A sampling period can straddle a switch, even with the window in the tray.
+                    if palette_change.is_none()
+                        && motion
+                        && overlay.page == crate::touch::Page::Theme
+                        && r.as_ref().is_some_and(|old| {
+                            let manual = old.theme.mode != theme.mode;
+                            let same_session = last.is_some_and(|(previous, _, _)| previous == rev);
+                            let id = render_id(theme.id, theme.mode, time);
+                            ((same_session || manual) && transition::paired(old.theme.id, id))
+                                || (manual && matches!(id, 18 | 19) && old.theme.id == id)
+                        })
+                    {
+                        palette_change = r.take().map(|old| PaletteChange::new(old, state));
+                    }
+                    let painter = renderer_at(&mut r, &theme, time, clip.is_some(), &history);
+                    if let Some(change) = &palette_change {
+                        palette_change_elapsed = change.start.elapsed();
+                        change.render(
+                            &mut frame,
+                            painter,
+                            time,
+                            palette_change_elapsed,
+                            particles.then(|| phase.advance(Instant::now())),
+                        );
+                    } else if particles {
+                        let cache = layers.get_or_insert_with(Layers::new);
+                        // The foreground is stable between data transitions and clock ticks.
+                        // Rebuild it on the first slot of each period, including after a revision.
+                        if cached != Some((time, state.t)) {
+                            painter.animate(&mut frame, state, time);
+                            if let Some(lut) = &lut {
+                                if cached.is_some() {
+                                    patch_effects(
+                                        frame.bytes(),
+                                        cache.clean.bytes(),
+                                        &mut cache.packet,
+                                        flip,
+                                        lut,
+                                    );
+                                } else {
+                                    cache.packet.resize(LENGTH, 0);
+                                    pack_calibrated(frame.bytes(), &mut cache.packet, flip, color);
+                                }
+                            }
+                            std::mem::swap(&mut frame, &mut cache.clean);
+                            cached = Some((time, state.t));
+                        }
+                        frame.0.data_mut().copy_from_slice(cache.clean.bytes());
+                        crate::effects::draw(
+                            &mut frame,
+                            painter.theme.id,
+                            phase.advance(Instant::now()),
+                            painter.theme.light,
+                            painter.theme.mode.hour(time),
+                        );
+                        if let Some(lut) = &lut {
+                            packet.copy_from_slice(&cache.packet);
+                            patch_effects(
+                                frame.bytes(),
+                                cache.clean.bytes(),
+                                &mut packet,
+                                flip,
+                                lut,
+                            );
+                        }
+                    } else if overlay.page == crate::touch::Page::Theme {
+                        let elapsed = origin.elapsed();
+                        if let Some(video) = &clip {
+                            let i = if motion {
+                                (elapsed.as_millis() * crate::clip_format::FPS as u128 / 1000)
+                                    as usize
+                            } else {
+                                0
+                            };
+                            painter.draw_clip(&mut frame, video, i, state, time);
+                        } else if let Some((kind, player)) = live_pclip.as_mut() {
+                            let i = (elapsed.as_millis() * player.fps() as u128 / 1000) as usize;
+                            if *kind == 1 {
+                                painter.draw_rain(
+                                    &mut frame,
+                                    player.frame_at(i),
+                                    state,
+                                    time,
+                                    elapsed.as_secs_f64(),
+                                );
+                            } else {
+                                painter.draw_sunset(&mut frame, player.frame_at(i), state, time);
+                            }
+                            if accents {
+                                crate::effects::draw(
+                                    &mut frame,
+                                    painter.theme.id,
+                                    phase.advance(Instant::now()),
+                                    painter.theme.light,
+                                    0.,
+                                );
+                            }
+                        } else {
+                            painter.animate(&mut frame, state, time);
+                        }
+                    } else {
+                        crate::touch_ui::panel(&mut frame, overlay, painter.theme.light);
+                    }
+                    if push && (!particles || palette_change.is_some()) {
                         pack_calibrated(frame.bytes(), &mut packet, flip, color);
                     }
                     self.change(|s| {
@@ -430,16 +652,33 @@ impl Hub {
                         }
                     });
                 }
-                if done {
-                    break;
-                }
-                let due =
-                    (((start.elapsed().as_millis() as u64 / FRAME_MS) + 1) * FRAME_MS).min(SPAN_MS);
-                self.pause(D::from_millis(due).saturating_sub(start.elapsed()), |s| {
-                    s.revision == rev && s.active()
-                });
+                let wait = if let Some(change) = &palette_change {
+                    if palette_change_elapsed >= change.duration() {
+                        // Reuse the normal cadence and rebuild any cached particle base.
+                        next = Instant::now();
+                        break;
+                    }
+                    let tick = change.start.elapsed().as_millis() as u64 / FRAME_MS + 1;
+                    D::from_millis(tick * FRAME_MS)
+                        .min(change.duration())
+                        .saturating_sub(change.start.elapsed())
+                } else {
+                    if done {
+                        break;
+                    }
+                    slot = (slot + 1).max((start.elapsed().as_millis() as u64 * slots) / span + 1);
+                    if slot >= slots {
+                        break;
+                    }
+                    let due = (slot * span).div_ceil(slots);
+                    D::from_millis(due).saturating_sub(start.elapsed())
+                };
+                self.pause(wait, |s| s.revision == rev && s.active());
                 let s = self.get();
                 if s.revision != rev || s.quit || !s.active() {
+                    if !s.active() {
+                        live_pclip = None;
+                    }
                     break;
                 }
             }
@@ -519,6 +758,7 @@ impl Hub {
                             if part.is_empty() {
                                 let mut m = m.lock().unwrap();
                                 m.writes += 1;
+                                m.frames.push(Instant::now());
                                 if m.blocked && m.writes == 3 {
                                     return Ok(-7);
                                 }
@@ -578,6 +818,8 @@ impl Hub {
                                 return;
                             }
                             s.last_error = err.to_string();
+                            s.last_frame = None;
+                            s.overlay = Default::default();
                             if stop {
                                 s.switch(false);
                                 s.status = format!("已停止 · {err}");
@@ -680,6 +922,9 @@ impl Hub {
                 last = Some(Instant::now());
                 let mut state = self.get();
                 if state.epoch == epoch {
+                    if state.last_frame.is_none() && real {
+                        state.stream_id = state.stream_id.wrapping_add(1);
+                    }
                     state.sent += 1;
                     state.retries = 0;
                     state.last_frame = last;
@@ -705,6 +950,34 @@ impl Hub {
 fn retry_delay(failures: u32) -> D {
     D::from_secs([1, 2, 4, 8, 15, 30][failures.min(5) as usize])
 }
+fn renderer_at<'a>(
+    cache: &'a mut Option<Renderer>,
+    style: &Theme,
+    time: Time,
+    video: bool,
+    history: &crate::panorama::History,
+) -> &'a Renderer {
+    let id = render_id(style.id, style.mode, time);
+    if cache.as_ref().is_none_or(|p| {
+        p.theme.id != id || !same_art(&p.theme, style) || p.theme.desk != style.desk
+    }) {
+        let theme = Theme {
+            id,
+            ..style.clone()
+        };
+        *cache = Some(if video {
+            Renderer::for_clip(theme)
+        } else {
+            Renderer::new(theme)
+        });
+    }
+    let painter = cache.as_mut().unwrap();
+    painter.theme.light = style.light;
+    painter.theme.mode = style.mode;
+    painter.history = *history;
+    painter
+}
+
 fn same_art(a: &Theme, b: &Theme) -> bool {
     match (&a.art, &b.art) {
         (Some(a), Some(b)) => Arc::ptr_eq(a, b),
@@ -716,6 +989,63 @@ fn same_art(a: &Theme, b: &Theme) -> bool {
 #[cfg(test)]
 mod resident_tests {
     use super::*;
+    #[test]
+    fn day_night_switch_rebuilds_the_correct_base_without_changing_selection() {
+        let mut history = crate::panorama::History::default();
+        let data = Stats {
+            cpu: Some(64),
+            gpu: Some(37),
+            ..Default::default()
+        };
+        history.append(data);
+        let mut actual = Canvas::frame(0);
+        let mut expected = Canvas::frame(0);
+        for (id, day, night) in [
+            (12, 12, 13),
+            (14, 15, 14),
+            (18, 18, 18),
+            (19, 19, 19),
+            (17, 17, 17),
+        ] {
+            let style = Theme {
+                id,
+                light: 80,
+                ..Default::default()
+            };
+            let mut cached = None;
+            for (hour, minute, raw) in [
+                (6, 59, night),
+                (7, 0, day),
+                (18, 59, day),
+                (19, 0, night),
+                (0, 0, night),
+                (12, 0, day),
+            ] {
+                let t = Time {
+                    hour,
+                    minute,
+                    day: 1,
+                    month: 1,
+                    ..Default::default()
+                };
+                let painter = renderer_at(&mut cached, &style, t, false, &history);
+                assert_eq!(style.id, id);
+                assert_eq!(painter.theme.id, raw);
+                painter.render(&mut actual, data, t);
+                let mut reference = Renderer::new(Theme {
+                    id: raw,
+                    ..style.clone()
+                });
+                reference.history = history;
+                reference.render(&mut expected, data, t);
+                assert!(
+                    actual.bytes() == expected.bytes(),
+                    "style {id} at {hour}:{minute}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn bounded_retry_and_stop() {
         assert_eq!(

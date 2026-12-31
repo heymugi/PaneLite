@@ -1,33 +1,79 @@
-//! 15 fixed themes. Keep the on-disk IDs stable across UI changes.
-use crate::{canvas::*, gfx, motion::Motion, panorama::History, stats::*};
+//! The gallery saves a style ID. Only the renderer needs its current day/night variant.
+pub use crate::daylight::Mode;
+use crate::{canvas::*, gfx, motion::Motion, panorama::History, stats::*, transition::Tones};
 use std::sync::Arc;
-use tiny_skia::{
-    Color, FillRule, GradientStop, LineCap, LineJoin, LinearGradient, Paint, PathBuilder, Point,
-    SpreadMode, Stroke, Transform,
-};
 
-pub const THEMES: [(usize, &str); 12] = [
-    (12, "刊格 · 暖纸"),
-    (13, "刊格 · 墨岩"),
-    (14, "精工 · 曜黑"),
-    (15, "精工 · 暖石"),
+pub const THEMES: [(usize, &str); 14] = [
+    (12, "刊格"),
+    (14, "精工"),
+    (20, "雨窗 · 暮霓"),
+    (21, "雨窗 · 银翼"),
+    (22, "落日 · 台沿"),
+    (23, "落日 · 声浪"),
+    (24, "落日 · 座舱"),
+    (19, "莫兰迪 · 左窗"),
+    (18, "莫兰迪 · 右窗"),
     (16, "星夜 · 画室"),
     (17, "荧光 · ES03"),
-    (18, "莫兰迪 · 燕麦"),
-    (19, "莫兰迪 · 暮灰"),
     (9, "暖瓷 · 浅灰"),
     (0, "瑞格 · 暗岩"),
     (1, "白瓷 · 刊物"),
-    (3, "墨金 · 奢雅"),
 ];
 
+type Variant = (usize, &'static str);
+struct Pair {
+    style: usize,
+    day: Variant,
+    night: Variant,
+}
+const PAIRS: [Pair; 2] = [
+    Pair {
+        style: 12,
+        day: (12, "刊格 · 暖纸"),
+        night: (13, "刊格 · 墨岩"),
+    },
+    Pair {
+        style: 14,
+        day: (15, "精工 · 暖石"),
+        night: (14, "精工 · 曜黑"),
+    },
+];
+
+pub fn style_id(id: usize) -> usize {
+    PAIRS
+        .iter()
+        .find(|p| p.day.0 == id || p.night.0 == id)
+        .map_or(id, |p| p.style)
+}
+
+pub fn timed_variant(style: usize, day: bool) -> Option<Variant> {
+    PAIRS
+        .iter()
+        .find(|p| p.style == style)
+        .map(|p| if day { p.day } else { p.night })
+}
+
+pub fn render_id(style: usize, mode: Mode, t: Time) -> usize {
+    timed_variant(style, mode.resolve(style, t) == Mode::Day).map_or(style, |v| v.0)
+}
+
+// Benchmark the 11 base designs. Morandi's two layouts each have their own solar clock.
+pub fn variants() -> impl Iterator<Item = Variant> {
+    THEMES.into_iter().flat_map(|item| {
+        let day = timed_variant(item.0, true);
+        let night = timed_variant(item.0, false);
+        std::iter::once(day.unwrap_or(item)).chain(night)
+    })
+}
+
 pub fn tracks_history(id: usize) -> bool {
-    matches!(id, 3 | 9 | 14 | 15 | 17 | 18)
+    matches!(id, 9 | 14 | 15 | 17 | 18 | 20 | 21)
 }
 
 #[derive(Clone, Default)]
 pub struct Theme {
     pub id: usize,
+    pub mode: Mode,
     pub art: Option<Arc<Canvas>>,
     pub light: u8,
     pub desk: crate::panorama::Desk,
@@ -36,24 +82,71 @@ pub struct Theme {
 pub struct Renderer {
     pub theme: Theme,
     base: Canvas,
+    rain_overlay: Option<Canvas>,
+    sunset_overlay: Option<Arc<Canvas>>,
     pub history: History,
 }
 
 impl Renderer {
+    pub fn for_clip(theme: Theme) -> Self {
+        Self {
+            base: crate::panorama::film_cover(&theme),
+            rain_overlay: None,
+            sunset_overlay: None,
+            theme,
+            history: Default::default(),
+        }
+    }
+    pub fn draw_clip(
+        &self,
+        b: &mut Canvas,
+        video: &crate::clip::Clip,
+        index: usize,
+        m: Motion,
+        t: Time,
+    ) {
+        video.paint(index, b, Some(&self.base));
+        self.foreground(b, m, t, self.theme.mode.hour(t));
+    }
+    pub fn draw_rain(&self, b: &mut Canvas, glass: &Canvas, m: Motion, t: Time, seconds: f64) {
+        if let Some(ov) = &self.rain_overlay {
+            crate::rain_glass::composite(b, glass, ov, seconds);
+        } else {
+            b.0.data_mut().copy_from_slice(glass.bytes());
+        }
+        crate::rain_glass::draw_live(b, self.theme.id, m.values(), t, m, &self.history, true);
+        dim(b, self.theme.light);
+    }
+    pub fn draw_sunset(&self, b: &mut Canvas, video: &Canvas, m: Motion, t: Time) {
+        if let Some(ov) = &self.sunset_overlay {
+            crate::sunset_ebony::composite(self.theme.id, b, video, ov);
+        } else {
+            b.0.data_mut().copy_from_slice(video.bytes());
+        }
+        crate::sunset_ebony::draw(b, self.theme.id, m.values(), t, m);
+        dim(b, self.theme.light);
+    }
     pub fn new(theme: Theme) -> Self {
+        let rain_overlay =
+            crate::rain_glass::is_rain(theme.id).then(|| crate::rain_glass::overlay(theme.id));
+        let sunset_overlay = crate::sunset_ebony::is_sunset(theme.id)
+            .then(|| crate::sunset_ebony::overlay(theme.id));
         let base = match theme.id {
             0 => base_swiss_dark(),
             1 => base_editorial_paper(),
-            3 => base_bento_brass(),
             9 => crate::panorama::background(&theme),
             12 => base_poster_v5(POSTER_PAPER),
             13 => base_poster_v5(POSTER_DARK),
             14..=19 => crate::themes_v16::background(theme.id),
+            20 | 21 => crate::rain_glass::static_base(theme.id),
+            22..=24 => crate::sunset_ebony::static_base(theme.id),
             _ => unreachable!("invalid theme"),
         };
         Self {
             theme,
             base,
+            rain_overlay,
+            sunset_overlay,
             history: Default::default(),
         }
     }
@@ -61,24 +154,64 @@ impl Renderer {
         self.animate(b, Motion::still(s), t)
     }
     pub fn animate(&self, b: &mut Canvas, m: Motion, t: Time) {
-        let s = m.values();
+        self.animate_at(b, m, t, self.theme.mode.hour(t));
+    }
+    pub fn animate_at(&self, b: &mut Canvas, m: Motion, t: Time, hour: f32) {
         b.0.data_mut().copy_from_slice(self.base.bytes());
+        self.foreground(b, m, t, hour)
+    }
+    pub fn draw_transition(
+        &self,
+        b: &mut Canvas,
+        previous: &Self,
+        tones: Tones,
+        m: Motion,
+        t: Time,
+    ) -> usize {
+        let (day, night) = if matches!(self.theme.id, 12 | 15) {
+            (self, previous)
+        } else {
+            (previous, self)
+        };
+        tones.background(b, &day.base, &night.base);
+        let id = if tones.dark() {
+            night.theme.id
+        } else {
+            day.theme.id
+        };
+        match id {
+            12 | 13 => draw_poster_v5(b, m.values(), t, m, poster_tones(tones)),
+            14 | 15 => crate::themes_v16::draw_dial_transition(b, t, m, &self.history, tones),
+            _ => unreachable!("unpaired palette"),
+        }
+        dim(b, self.theme.light);
+        id
+    }
+    fn foreground(&self, b: &mut Canvas, m: Motion, t: Time, hour: f32) {
+        let s = m.values();
         match self.theme.id {
             0 => draw_swiss_dark(b, s, t, m),
             1 => draw_editorial_paper(b, s, t, m),
-            3 => draw_bento_brass(b, s, t, m, &self.history),
             9 => crate::panorama::draw(b, &self.theme, &self.history, m, t),
             12 => draw_poster_v5(b, s, t, m, POSTER_PAPER),
             13 => draw_poster_v5(b, s, t, m, POSTER_DARK),
             14..=19 => crate::themes_v16::draw(b, self.theme.id, s, t, m, &self.history),
+            20 | 21 => crate::rain_glass::draw(b, self.theme.id, s, t, m, &self.history),
+            22..=24 => crate::sunset_ebony::draw(b, self.theme.id, s, t, m),
             _ => unreachable!("invalid theme"),
         }
-        if self.theme.light < 100 {
-            let gain = self.theme.light as u16;
-            for p in b.0.data_mut().as_chunks_mut::<4>().0.iter_mut() {
-                for v in &mut p[..3] {
-                    *v = (*v as u16 * gain / 100) as u8;
-                }
+        if matches!(self.theme.id, 18 | 19) {
+            crate::morandi::paint(b, &self.base, self.theme.id, t, hour);
+        }
+        dim(b, self.theme.light);
+    }
+}
+pub fn dim(b: &mut Canvas, light: u8) {
+    if light < 100 {
+        let gain = light as u16;
+        for p in b.0.data_mut().as_chunks_mut::<4>().0.iter_mut() {
+            for v in &mut p[..3] {
+                *v = (*v as u16 * gain / 100) as u8;
             }
         }
     }
@@ -121,106 +254,6 @@ fn weekday_en(w: u16) -> &'static str {
 
 fn weekday_cn(w: u16) -> &'static str {
     ["日", "一", "二", "三", "四", "五", "六"][(w as usize) % 7]
-}
-
-/// 墨金主题的 CPU 与 GPU 历史负载曲线。
-#[allow(clippy::too_many_arguments)]
-fn draw_area_wave(
-    b: &mut Canvas,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    data: &[Value; 32],
-    c: Ink,
-    fill_alpha: u8,
-    thick: f32,
-    t: f32,
-) {
-    let base = y + h;
-    let peak = data.iter().flatten().max().copied().unwrap_or(15).max(15) as f32;
-    let step = w / 30.;
-    let mut pts = [(0f32, 0f32); 32];
-    let mut n = 0;
-    for (i, v) in data.iter().enumerate() {
-        let Some(val) = v else { continue };
-        let mut vv = *val as f32;
-        let mut px = x + step * (i as f32 - t);
-        if i == 0 {
-            if let Some(v2) = data[1] {
-                vv += t * (v2 as f32 - vv);
-            } else {
-                continue;
-            }
-            px = x;
-        } else if i == 31 {
-            if let Some(prev) = data[30] {
-                vv = prev as f32 * (1. - t) + vv * t;
-            }
-            px = x + w;
-        }
-        if px < x || px > x + w + 0.1 {
-            continue;
-        }
-        pts[n] = (px, base - h * (vv / peak).clamp(0., 1.));
-        n += 1;
-    }
-    if n < 2 {
-        return;
-    }
-    let mut p = PathBuilder::new();
-    p.move_to(pts[0].0, pts[0].1);
-    for pair in pts[..n].windows(2) {
-        let mid = (pair[0].0 + pair[1].0) * 0.5;
-        p.cubic_to(mid, pair[0].1, mid, pair[1].1, pair[1].0, pair[1].1);
-    }
-    if fill_alpha > 0 {
-        let mut fill = p.clone();
-        fill.line_to(pts[n - 1].0, base);
-        fill.line_to(pts[0].0, base);
-        fill.close();
-        let [r, g, bl] = rgb(c);
-        if let (Some(area), Some(sh)) = (
-            fill.finish(),
-            LinearGradient::new(
-                Point::from_xy(0., y),
-                Point::from_xy(0., base),
-                vec![
-                    GradientStop::new(0., Color::from_rgba8(r, g, bl, fill_alpha)),
-                    GradientStop::new(1., Color::from_rgba8(r, g, bl, 4)),
-                ],
-                SpreadMode::Pad,
-                Transform::identity(),
-            ),
-        ) {
-            b.0.fill_path(
-                &area,
-                &Paint {
-                    shader: sh,
-                    anti_alias: true,
-                    ..Default::default()
-                },
-                FillRule::Winding,
-                Transform::identity(),
-                None,
-            );
-        }
-    }
-    if let Some(line) = p.finish() {
-        b.0.stroke_path(
-            &line,
-            &gfx::rgba_paint(c, 240),
-            &Stroke {
-                width: thick,
-                line_cap: LineCap::Round,
-                line_join: LineJoin::Round,
-                ..Default::default()
-            },
-            Transform::identity(),
-            None,
-        );
-        b.disk(pts[n - 1].0, pts[n - 1].1, 2.4, c);
-    }
 }
 
 // ============================================================================
@@ -777,6 +810,26 @@ const POSTER_DARK: PosterPalette = PosterPalette {
     r_accent: 0xe84d35,
 };
 
+fn poster_tones(tones: Tones) -> PosterPalette {
+    let day = POSTER_PAPER;
+    let night = POSTER_DARK;
+    let p = if tones.dark() { night } else { day };
+    // The clock column is dark in both layouts, so it keeps its light text.
+    PosterPalette {
+        ink: tones.ink(p.ink),
+        body: tones.ink(p.body),
+        sub: tones.ink(p.sub),
+        faint: tones.ink(p.faint),
+        track: tones.surface(day.track, night.track),
+        accent: tones.accent(p.accent),
+        r_ink: tones.surface(day.r_ink, night.r_ink),
+        r_stone: tones.surface(day.r_stone, night.r_stone),
+        r_sub: tones.surface(day.r_sub, night.r_sub),
+        r_track: tones.surface(day.r_track, night.r_track),
+        ..p
+    }
+}
+
 fn base_poster_v5(p: PosterPalette) -> Canvas {
     let mut b = Canvas::frame(0);
     for (i, px) in b.0.data_mut().as_chunks_mut::<4>().0.iter_mut().enumerate() {
@@ -1162,273 +1215,4 @@ fn draw_poster_v5(b: &mut Canvas, s: Stats, t: Time, m: Motion, p: PosterPalette
     let rx_str = fmt_rate_spaced(s.rx);
     let rx_w = b.text(&rx_str, 930, 320, 14, DIN_LIGHT, 400, p.r_ink, 1);
     b.text("↓", 930 - rx_w - 14, 319, 12, UI, 700, p.r_stone, 0);
-}
-
-// ============================================================================
-// 3：墨金 · 奢雅 — Apple Bento × 黑金奢表（78px 铂金占用 + 48px 拉丝金温度 + 74px 雕塑时钟）
-// ============================================================================
-
-fn base_bento_brass() -> Canvas {
-    let mut b = Canvas::frame(0x090a0c);
-    let cards = [
-        (16., 16., 312., 232.),   // CPU 主角卡
-        (336., 16., 312., 232.),  // GPU 主角卡
-        (656., 16., 288., 146.),  // 雕塑时钟主角卡
-        (656., 170., 288., 174.), // 内存与显存双储卡
-        (16., 256., 312., 88.),   // 边缘核心与散热卡
-        (336., 256., 312., 88.),  // 边缘吞吐卡
-    ];
-    for (x, y, w, h) in cards {
-        gfx::glass_card(
-            &mut b, x, y, w, h, 14., 0x15161a, 255, 0x101114, 255, 0x292a30, 255,
-        );
-    }
-    b.rect(674, 257, 252, 1, 0x24252b);
-    b.rect(172, 270, 1, 60, 0x24252b);
-    b.rect(492, 270, 1, 60, 0x24252b);
-    b
-}
-
-fn draw_bento_brass(b: &mut Canvas, s: Stats, t: Time, m: Motion, history: &History) {
-    const PLATINUM: Ink = 0xf5f6f8;
-    const GOLD: Ink = 0xe2c28a;
-    const SILVER: Ink = 0xa8b8d0;
-    const MUTE: Ink = 0x767982;
-
-    // ================== Bento 1：CPU 霸主卡（78px 占用 + 48px 拉丝金温度） ==================
-    b.disk(34., 36., 3.5, GOLD);
-    b.text("CPU", 46, 36, 12, GEOM, 700, GOLD, -1);
-    b.text(cpu_model(), 310, 36, 11, MONO, 400, MUTE, 1);
-
-    let c_big = m.from.cpu.unwrap_or(0) >= 100 || m.to.cpu.unwrap_or(0) >= 100;
-    let cw = b.rolling(
-        m,
-        m.from.cpu,
-        m.to.cpu,
-        28,
-        102,
-        if c_big { 62 } else { 78 },
-        LIGHT,
-        PLATINUM,
-        -1,
-    );
-    b.text("%", 32 + cw, 118, 20, GEOM, 600, GOLD, -1);
-
-    // 右侧醒目 48px 拉丝金温度 + 紧贴下方的功耗/频率
-    b.text(&fmt_val(s.cpu_temp, "°"), 310, 92, 48, GEOM, 600, GOLD, 1);
-    b.text(
-        &format!("{}  ·  {}", fmt_val(s.cpu_w, "W"), fmt_val(s.cpu_mhz, "M")),
-        310,
-        138,
-        12,
-        MONO,
-        400,
-        SILVER,
-        1,
-    );
-    draw_area_wave(
-        b,
-        30.,
-        170.,
-        280.,
-        62.,
-        history.series(0),
-        GOLD,
-        48,
-        1.7,
-        m.t,
-    );
-
-    // ================== Bento 2：GPU 霸主卡（78px 占用 + 48px 拉丝金温度） ==================
-    b.disk(354., 36., 3.5, SILVER);
-    b.text("GPU", 366, 36, 12, GEOM, 700, SILVER, -1);
-    b.text(gpu_model(), 630, 36, 11, MONO, 400, MUTE, 1);
-
-    let g_big = m.from.gpu.unwrap_or(0) >= 100 || m.to.gpu.unwrap_or(0) >= 100;
-    let gw = b.rolling(
-        m,
-        m.from.gpu,
-        m.to.gpu,
-        348,
-        102,
-        if g_big { 62 } else { 78 },
-        LIGHT,
-        PLATINUM,
-        -1,
-    );
-    b.text("%", 352 + gw, 118, 20, GEOM, 600, SILVER, -1);
-
-    b.text(&fmt_val(s.temp, "°"), 630, 92, 48, GEOM, 600, GOLD, 1);
-    b.text(
-        &format!("{}  ·  {}", fmt_val(s.power, "W"), fmt_val(s.core, "M")),
-        630,
-        138,
-        12,
-        MONO,
-        400,
-        SILVER,
-        1,
-    );
-    draw_area_wave(
-        b,
-        350.,
-        170.,
-        280.,
-        62.,
-        history.series(1),
-        SILVER,
-        48,
-        1.7,
-        m.t,
-    );
-
-    // ================== Bento 3：74px 雕塑时钟主角卡 ==================
-    let tw = b.text(&t.clock(), 672, 74, 72, LIGHT, 300, PLATINUM, -1);
-    b.text(
-        &format!(":{:02}", t.second),
-        676 + tw,
-        58,
-        22,
-        LIGHT,
-        400,
-        GOLD,
-        -1,
-    );
-    let date_s = format!(
-        "{:02}月{:02}日  ·  星期{}",
-        t.month,
-        t.day,
-        weekday_cn(t.weekday)
-    );
-    b.text(&date_s, 676, 134, 12, UI, 500, MUTE, -1);
-
-    // ================== Bento 4：内存与显存 ==================
-    b.text("RAM", 674, 194, 11, GEOM, 700, GOLD, -1);
-    b.text(
-        &fmt_gb_pair(s.ram_used, s.ram_total),
-        720,
-        194,
-        11,
-        MONO,
-        400,
-        MUTE,
-        -1,
-    );
-    b.text(&fmt_val(s.ram, "%"), 926, 196, 24, GEOM, 600, PLATINUM, 1);
-    gfx::gradient_bar(
-        b,
-        674.,
-        226.,
-        252.,
-        6.,
-        m.blend(m.from.ram, m.to.ram),
-        GOLD,
-        0xf6e2bc,
-        0x24252b,
-        255,
-    );
-
-    b.text("VRAM", 674, 280, 11, GEOM, 700, SILVER, -1);
-    b.text(
-        &fmt_gb_pair(s.vram_used, s.vram_total),
-        724,
-        280,
-        11,
-        MONO,
-        400,
-        MUTE,
-        -1,
-    );
-    b.text(&fmt_val(s.vram, "%"), 926, 282, 24, GEOM, 600, PLATINUM, 1);
-    gfx::gradient_bar(
-        b,
-        674.,
-        312.,
-        252.,
-        6.,
-        m.blend(m.from.vram, m.to.vram),
-        SILVER,
-        PLATINUM,
-        0x24252b,
-        255,
-    );
-
-    // ================== Bento 5 & 6：底部克制 L3 辅项 ==================
-    b.text("P 核", 32, 282, 11, UI, 600, GOLD, -1);
-    b.text(
-        &format!("{}% · {}M", fmt_val(s.p_load, ""), fmt_val(s.p_mhz, "")),
-        158,
-        282,
-        11,
-        MONO,
-        400,
-        PLATINUM,
-        1,
-    );
-    b.text("E 核", 32, 316, 11, UI, 500, MUTE, -1);
-    b.text(
-        &format!("{}% · {}M", fmt_val(s.e_load, ""), fmt_val(s.e_mhz, "")),
-        158,
-        316,
-        11,
-        MONO,
-        400,
-        MUTE,
-        1,
-    );
-
-    b.text("风扇", 188, 282, 11, UI, 600, SILVER, -1);
-    b.text(
-        &format!("{}% · {}R", fmt_val(s.fan, ""), fmt_val(s.rpm, "")),
-        312,
-        282,
-        11,
-        MONO,
-        400,
-        PLATINUM,
-        1,
-    );
-    b.text("显存", 188, 316, 11, UI, 500, MUTE, -1);
-    b.text(
-        &format!(
-            "{}% · {}M",
-            fmt_val(s.mem_busy, ""),
-            fmt_val(s.mem_clock, "")
-        ),
-        312,
-        316,
-        11,
-        MONO,
-        400,
-        MUTE,
-        1,
-    );
-
-    b.text("下载", 352, 282, 11, UI, 500, MUTE, -1);
-    b.text(&fmt_rate_compact(s.rx), 478, 282, 13, DIN, 600, GOLD, 1);
-    b.text("读取", 352, 316, 11, UI, 500, MUTE, -1);
-    b.text(
-        &fmt_rate_compact(s.disk_read),
-        478,
-        316,
-        12,
-        DIN,
-        500,
-        MUTE,
-        1,
-    );
-
-    b.text("上传", 508, 282, 11, UI, 500, MUTE, -1);
-    b.text(&fmt_rate_compact(s.tx), 632, 282, 13, DIN, 600, SILVER, 1);
-    b.text("写入", 508, 316, 11, UI, 500, MUTE, -1);
-    b.text(
-        &fmt_rate_compact(s.disk_write),
-        632,
-        316,
-        12,
-        DIN,
-        500,
-        MUTE,
-        1,
-    );
 }

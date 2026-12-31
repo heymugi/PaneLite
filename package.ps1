@@ -50,7 +50,8 @@ $source = $common.Clone()
 foreach ($rel in @('.gitignore','build.ps1','build.rs','verify.ps1','version.ps1','package.ps1',
         'CONTRIBUTING.md','Cargo.toml','Cargo.lock','assets/dial_obsidian.jpg','assets/dial_stone.jpg',
         'assets/art_vangogh_atelier.jpg','assets/vfd_sony_es03.jpg',
-        'assets/pixel_morandi_oatmeal.png','assets/pixel_morandi_dusk.png')) {
+        'assets/pixel_morandi_oatmeal.png','assets/pixel_morandi_dusk.png',
+        'assets/sunset_ebony_lip.png','assets/sunset_ebony_hifi.png','assets/sunset_ebony_cockpit.png')) {
     $source[$rel] = Join-Path $PSScriptRoot $rel
 }
 if (Test-Path -LiteralPath "$PSScriptRoot/.github") {
@@ -70,8 +71,15 @@ $binary = $common.Clone()
 foreach ($name in $fanFiles.Runtime) {
     $binary["fan/$name"] = Join-Path "$dist/$app/fan" $name
 }
-foreach ($exe in @('PaneLite.exe','PaneLite-Sensors.exe')) {
+foreach ($exe in @('PaneLite.exe','PaneLite-Sensors.exe','PaneLite-Video.exe')) {
     $binary[$exe] = (Get-Item -LiteralPath "$dist/$app/$exe").FullName
+}
+foreach ($clipName in @('rain_glass.pclip', 'sunset_drive.pclip')) {
+    $optionalClip = Join-Path $PSScriptRoot "assets/$clipName"
+    if (Test-Path -LiteralPath $optionalClip) {
+        $source["assets/$clipName"] = $optionalClip
+        $binary["assets/$clipName"] = $optionalClip
+    }
 }
 $h1 = Write-VKLightArchive "$app-source" $source
 $h2 = Write-VKLightArchive "$app-win-x64" $binary
@@ -81,4 +89,5 @@ $sums = @(
     "$($h2.Hash.ToLowerInvariant())  $app-win-x64.zip",
     "$($h1.Hash.ToLowerInvariant())  $app-source.zip"
 )
-$sums | Set-Content -LiteralPath (Join-Path $dist 'SHA256SUMS.txt') -Encoding ascii
+$sumsName = if ($version.Contains('-beta.')) { "SHA256SUMS-$version.txt" } else { 'SHA256SUMS.txt' }
+$sums | Set-Content -LiteralPath (Join-Path $dist $sumsName) -Encoding ascii

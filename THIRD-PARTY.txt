@@ -1,7 +1,7 @@
 PaneLite (formerly VKLight) Rust · Windows x64
 
 Built-in Theme Artwork (assets/)
-All 6 embedded background images in assets/
+The following six embedded background images in assets/
   - art_vangogh_atelier.jpg
   - dial_obsidian.jpg
   - dial_stone.jpg
@@ -10,6 +10,12 @@ All 6 embedded background images in assets/
   - vfd_sony_es03.jpg
 are original / AI-generated artwork created by the project author and are
 freely redistributable as part of this repository.
+
+Additional PaneLite theme assets distributed with version 1.8.0
+  - assets/sunset_ebony_lip.png, assets/sunset_ebony_hifi.png and
+    assets/sunset_ebony_cockpit.png (embedded instrument overlays)
+  - assets/rain_glass.pclip and assets/sunset_drive.pclip
+    (silent 960 x 360 animation loops in the PGC1 format)
 
 Protocol references
 https://github.com/syntensa/libre-panel/issues/75 (YuukiNoa, hardware report)
@@ -940,6 +946,8 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 -----------------------------------------------------------------
+windows 0.58.0, windows-core 0.58.0, windows-implement 0.58.0,
+windows-interface 0.58.0, windows-result 0.2.0, windows-strings 0.1.0,
 windows-sys 0.59.0 | MIT OR Apache-2.0
 https://github.com/microsoft/windows-rs
 

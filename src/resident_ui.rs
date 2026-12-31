@@ -13,7 +13,7 @@ use std::time::Instant;
 pub const HOME_CONTROLS: [Button; 1] = [(Devices, 854, 12, 100, 30)];
 
 pub const DEVICE_CONTROLS: [Button; 2] =
-    [(Check, 1010, 82, 118, 32), (OpenDevice, 236, 146, 312, 344)];
+    [(Check, 1010, 82, 118, 32), (OpenDevice, 236, 146, 445, 362)];
 
 pub const CONTROLS: [Button; 6] = [
     (Login, 236, 118, 512, 76),
@@ -113,9 +113,7 @@ pub fn paint_devices(e: &Editor, b: &mut Canvas, scale: f32) {
     let live = push && !waiting && status == "正在推屏";
     let mut u = Ui::new(b, scale, e.ui_light);
     let p = u.p;
-    u.backdrop();
-    draw_sidebar(e, &mut u);
-    u.hline(212., 54., 956., p.border);
+    u.backdrop(e);
     u.text("设备管理", 236., 27., 15.5, UI, 600, p.text, -1);
     u.text(
         "选择屏显设备以管理主题、壁纸与输出参数",
@@ -127,7 +125,7 @@ pub fn paint_devices(e: &Editor, b: &mut Canvas, scale: f32) {
         p.text_muted,
         -1,
     );
-    tray_button(e, &mut u);
+    u.origin(e.layout.body());
 
     // 顶部设备状态与只读检测横幅条
     u.glass_card(236., 72., 908., 52., 12.);
@@ -205,7 +203,7 @@ pub fn paint_devices(e: &Editor, b: &mut Canvas, scale: f32) {
         u.text(st_txt, x + w - 50., y + 30., 11., UI, 600, st_col, 0);
 
         // 副屏精致线框示意图（8:3 宽屏机身轮廓）
-        let (mx, my, mw, mh) = (x + 56., y + 72., 200., 84.);
+        let (mx, my, mw, mh) = (x + (w - 200.) / 2., y + 72., 200., 84.);
         u.box_card(mx, my, mw, mh, 12., p.stage_bg, p.border_strong);
         u.stroke_round(
             mx + 6.,
@@ -290,7 +288,7 @@ pub fn paint_devices(e: &Editor, b: &mut Canvas, scale: f32) {
             -1,
         );
         u.text(
-            "12 套 · 瀑布流管理",
+            &format!("{} 套 · 4 套可选时段", crate::skins::THEMES.len()),
             x + w - 24.,
             y + 288.,
             12.,
@@ -316,7 +314,8 @@ pub fn paint_devices(e: &Editor, b: &mut Canvas, scale: f32) {
 
     // 扩展占位卡片：更多屏显设备（为多设备开源路线预留清晰位置）
     {
-        let (x, y, w, h) = (566., 146., 312., 344.);
+        let (_, x, y, w, h) = DEVICE_CONTROLS[1];
+        let (x, y, w, h) = ((x + w + 18) as f32, y as f32, w as f32, h as f32);
         u.box_card(x, y, w, h, 14., p.surface_tile, p.border);
         let (cx, cy) = (x + w * 0.5, y + 114.);
         u.box_card(cx - 28., cy - 28., 56., 56., 16., p.surface, p.border);
@@ -364,7 +363,7 @@ pub fn paint_devices(e: &Editor, b: &mut Canvas, scale: f32) {
         );
     }
 
-    u.hline(212., 616., 956., p.border);
+    u.footer(e);
     if e.note.is_empty() {
         u.text(
             "点击 Valkyrie VK03 卡片即可进入瀑布流主题管理；左侧栏可随时启停推屏与调色。",
@@ -386,9 +385,7 @@ pub fn paint_home(e: &Editor, b: &mut Canvas, scale: f32) {
     let stats = e.hub.get().stats;
     let mut u = Ui::new(b, scale, e.ui_light);
     let p = u.p;
-    u.backdrop();
-    draw_sidebar(e, &mut u);
-    u.hline(212., 54., 956., p.border);
+    u.backdrop(e);
     u.text("硬件概览", 236., 27., 15.5, UI, 600, p.text, -1);
     u.text(
         "本机配置一览与实时温度监控",
@@ -403,6 +400,7 @@ pub fn paint_home(e: &Editor, b: &mut Canvas, scale: f32) {
 
     // 顶栏右侧快捷入口：进入设备管理
     {
+        u.origin(e.layout.right());
         let (_, x, y, w, h) = HOME_CONTROLS[0];
         let (x, y, w, h) = (x as f32, y as f32, w as f32, h as f32);
         let hover = e.hover == Some(Devices);
@@ -433,9 +431,10 @@ pub fn paint_home(e: &Editor, b: &mut Canvas, scale: f32) {
             0,
         );
     }
-    tray_button(e, &mut u);
-
-    // 左侧 2×3 现代 Bento 硬件配置瓷砖网格（x = 236..776, y = 74..598）
+    // Expand both hardware columns on wide windows, keeping the meters aligned.
+    let (dx, dy) = e.layout.body();
+    let extra = dx.min(130);
+    u.origin((dx - extra, dy));
     let gpu_sub = match (stats.vram_total, stats.core) {
         (Some(v), Some(mhz)) => format!("显存 {:.1} GiB  ·  核心 {mhz} MHz", v as f64 / 1024.0),
         (Some(v), None) => format!("显存 {:.1} GiB", v as f64 / 1024.0),
@@ -443,7 +442,7 @@ pub fn paint_home(e: &Editor, b: &mut Canvas, scale: f32) {
         (None, None) if stats.cooling.shared_data_ready => "HWiNFO 通用传感器已连".into(),
         _ => "系统显示适配器".into(),
     };
-    let tile_w = 264.;
+    let tile_w = 264. + extra as f32;
     let tile_h = 166.;
     let gap = 12.;
 
@@ -715,6 +714,7 @@ pub fn paint_home(e: &Editor, b: &mut Canvas, scale: f32) {
     }
 
     // 右上卡：实时传感器
+    u.origin((dx + extra, dy));
     u.glass_card(792., 74., 354., 256., 12.);
     u.text("实时传感器", 812., 96., 13., UI, 600, p.text, -1);
     let src_tag = if stats.cooling.shared_data_ready {
@@ -813,7 +813,7 @@ pub fn paint_home(e: &Editor, b: &mut Canvas, scale: f32) {
         }
     }
 
-    u.hline(212., 616., 956., p.border);
+    u.footer(e);
     if e.note.is_empty() {
         let hint = if stats.cooling.shared_data_ready {
             "HWiNFO 共享内存已就绪。点左侧「设备管理」进入副屏主题配置，或直接左下角开始推屏。"
@@ -851,9 +851,7 @@ pub fn paint_temperature(e: &Editor, b: &mut Canvas, scale: f32) {
     let stats = e.hub.get().stats;
     let mut u = Ui::new(b, scale, e.ui_light);
     let p = u.p;
-    u.backdrop();
-    draw_sidebar(e, &mut u);
-    u.hline(212., 54., 956., p.border);
+    u.backdrop(e);
     u.text("CPU 温度服务", 236., 27., 15., UI, 600, p.text, -1);
     u.text(
         "传感器读数与服务管理",
@@ -865,7 +863,7 @@ pub fn paint_temperature(e: &Editor, b: &mut Canvas, scale: f32) {
         p.text_muted,
         -1,
     );
-    tray_button(e, &mut u);
+    u.origin(e.layout.body());
 
     let cards = [
         ("CPU 封装温度", stats.cpu_temp, "°C"),
@@ -1027,7 +1025,7 @@ pub fn paint_temperature(e: &Editor, b: &mut Canvas, scale: f32) {
         },
         !e.service && running,
     );
-    u.hline(212., 616., 956., p.border);
+    u.footer(e);
     if e.note.is_empty() {
         u.text(
             "按 Esc 返回硬件概览。",
@@ -1052,9 +1050,7 @@ pub fn paint_color(e: &Editor, b: &mut Canvas, scale: f32) {
     let lut = ColorLut::from_profile(color);
     let mut u = Ui::new(b, scale, e.ui_light);
     let p = u.p;
-    u.backdrop();
-    draw_sidebar(e, &mut u);
-    u.hline(212., 54., 956., p.border);
+    u.backdrop(e);
     u.text("副屏色彩校准", 236., 27., 15., UI, 600, p.text, -1);
     u.text(
         "仅校准推屏信号，桌面预览保持设计原色",
@@ -1066,7 +1062,7 @@ pub fn paint_color(e: &Editor, b: &mut Canvas, scale: f32) {
         p.text_muted,
         -1,
     );
-    tray_button(e, &mut u);
+    u.origin(e.layout.body());
 
     u.glass_card(236., 74., 908., 72., 12.);
     for (i, (label, preset)) in PRESETS.iter().enumerate() {
@@ -1273,7 +1269,7 @@ pub fn paint_color(e: &Editor, b: &mut Canvas, scale: f32) {
         u.stroke_round(sx + 0.5, 564.5, 99., 21., 5., 1.0, p.border);
     }
 
-    u.hline(212., 616., 956., p.border);
+    u.footer(e);
     if e.note.is_empty() {
         u.text(
             "调色仅作用于推屏信号，修改后自动保存。按 Esc 返回硬件概览。",
@@ -1340,9 +1336,7 @@ pub fn paint(e: &Editor, b: &mut Canvas, scale: f32) {
         p.text_muted
     };
 
-    u.backdrop();
-    draw_sidebar(e, &mut u);
-    u.hline(212., 54., 956., p.border);
+    u.backdrop(e);
     u.text("常驻与设备设置", 236., 27., 15., UI, 600, p.text, -1);
     u.text(
         "开机自启、托盘策略、CPU 温度服务与连接诊断",
@@ -1354,7 +1348,7 @@ pub fn paint(e: &Editor, b: &mut Canvas, scale: f32) {
         p.text_muted,
         -1,
     );
-    tray_button(e, &mut u);
+    u.origin(e.layout.body());
 
     u.glass_card(236., 76., 512., 480., 12.);
     u.text("启动与托盘", 256., 97., 12.5, UI, 600, p.text_sub, -1);
@@ -1555,7 +1549,7 @@ pub fn paint(e: &Editor, b: &mut Canvas, scale: f32) {
         -1,
     );
 
-    u.hline(212., 616., 956., p.border);
+    u.footer(e);
     if e.note.is_empty() {
         u.text(
             "所有设置更改均实时保存至本地配置文件。右键系统托盘图标可停止推屏或完全退出。",

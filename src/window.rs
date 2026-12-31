@@ -1,5 +1,9 @@
 #![allow(unsafe_op_in_unsafe_fn)]
-use crate::{device, editor::*};
+use crate::{
+    device,
+    editor::*,
+    layout::{HEIGHT, WIDTH},
+};
 use anyhow::{Result, ensure};
 use std::{
     cell::RefCell,
@@ -36,6 +40,31 @@ const TRAY: u32 = WM_APP + 7;
 const OPEN: u32 = WM_APP + 8;
 pub const STATUS: u32 = WM_APP + 9;
 pub const FRAME: u32 = WM_APP + 10;
+pub const TOUCH: u32 = WM_APP + 11;
+const TOUCH_TIMER: usize = 3;
+const CLIP_TIMER: usize = 4;
+
+unsafe fn touch_timer(h: HWND) {
+    if edit(|e| e.touch.timer()) {
+        let interval = if edit(|e| e.touch.page() == crate::touch::Page::Theme) {
+            500
+        } else {
+            80
+        };
+        SetTimer(h, TOUCH_TIMER, interval, None);
+    } else {
+        KillTimer(h, TOUCH_TIMER);
+    }
+}
+fn mouse_surface(l: LPARAM) -> Option<(i32, i32)> {
+    let (x, y) = client_point(l);
+    edit(|e| crate::touch_ui::point(e.layout, x, y))
+}
+unsafe fn mouse_sample(h: HWND, sample: crate::touch_hid::Sample) {
+    edit(|e| e.touch_input(sample, false, std::time::Instant::now()));
+    touch_timer(h);
+    InvalidateRect(h, null(), 0);
+}
 
 /// 根据深色/米白亮色模式同步调整 Windows 10/11 原生标题栏与边框色彩。
 unsafe fn apply_window_chrome(h: HWND, light: bool) {
@@ -87,11 +116,54 @@ unsafe fn tray(h: HWND, cmd: u32) -> bool {
     Shell_NotifyIconW(cmd, &data) != 0
 }
 unsafe fn restore(h: HWND) {
-    edit(|e| e.show(true));
-    ShowWindow(h, SW_RESTORE);
-    SetForegroundWindow(h);
+    if IsWindowVisible(h) != 0 && IsIconic(h) == 0 {
+        SetForegroundWindow(h);
+        return;
+    }
+    edit(Editor::begin_restore);
+    // The timer also checks for a ready frame if the notification queue was full.
     SetTimer(h, UPDATE, 1000, None);
-    InvalidateRect(h, null(), 0);
+    finish_restore(h);
+}
+
+unsafe fn finish_restore(h: HWND) {
+    let iconic = IsIconic(h) != 0;
+    let mut rect: RECT = zeroed();
+    let size = (!iconic && GetClientRect(h, &mut rect) != 0).then_some((rect.right, rect.bottom));
+    if !edit(|e| e.prepare_restore(size)) {
+        return;
+    }
+    // ShowWindow can synchronously send WM_SIZE/WM_PAINT on a different DPI.
+    // Never hold an editor borrow here. Keep the compositor from exposing the
+    // window until the final size has been painted and flushed to GDI.
+    const DWMWA_CLOAK: u32 = 13;
+    type SetAttr = unsafe extern "system" fn(HWND, u32, *const u32, u32) -> i32;
+    let dwm = crate::system_library("dwmapi.dll");
+    let set = dwm
+        .as_ref()
+        .ok()
+        .and_then(|dll| dll.get::<SetAttr>(b"DwmSetWindowAttribute\0").ok());
+    let cloak = set.filter(|set| set(h, DWMWA_CLOAK, &1, 4) >= 0);
+    ShowWindow(h, if iconic { SW_RESTORE } else { SW_SHOW });
+    let painted = RedrawWindow(
+        h,
+        null(),
+        null_mut(),
+        RDW_INVALIDATE | RDW_NOERASE | RDW_UPDATENOW,
+    );
+    let flushed = GdiFlush();
+    if let Some(set) = cloak {
+        let hr = set(h, DWMWA_CLOAK, &0, 4);
+        if hr < 0 {
+            hide(h);
+            alert(&format!("恢复窗口显示失败（0x{hr:08X}），请从托盘重试。"));
+            return;
+        }
+    }
+    if painted == 0 || flushed == 0 {
+        note(h, "窗口首帧提交失败，正在重新绘制。".into());
+    }
+    SetForegroundWindow(h);
 }
 unsafe fn hide(h: HWND) {
     if !tray(h, NIM_MODIFY) && !tray(h, NIM_ADD) {
@@ -100,7 +172,7 @@ unsafe fn hide(h: HWND) {
     }
     KillTimer(h, UPDATE);
     ShowWindow(h, SW_HIDE);
-    edit(|e| e.show(false));
+    edit(Editor::hide);
 }
 unsafe fn note(h: HWND, s: String) {
     edit(|e| {
@@ -109,12 +181,16 @@ unsafe fn note(h: HWND, s: String) {
     });
     InvalidateRect(h, null(), 0);
 }
-unsafe fn file(h: HWND) {
+unsafe fn file(h: HWND, video: bool) {
     let mut buf = vec![0u16; 32768];
     let mut f: OPENFILENAMEW = zeroed();
     f.lStructSize = size_of_val(&f) as u32;
     f.hwndOwner = h;
-    f.lpstrFilter = w!("背景图片\0*.png;*.jpg;*.jpeg;*.webp\0");
+    f.lpstrFilter = if video {
+        w!("H.264 MP4 · 建议 960×360 / 10 秒内\0*.mp4\0")
+    } else {
+        w!("背景图片或短视频\0*.png;*.jpg;*.jpeg;*.webp;*.mp4\0")
+    };
     f.lpstrFile = buf.as_mut_ptr();
     f.nMaxFile = buf.len() as u32;
     f.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER;
@@ -133,36 +209,50 @@ unsafe fn file(h: HWND) {
 unsafe fn import(h: HWND, path: PathBuf) {
     if let Err(e) = edit(|v| v.import(path)) {
         note(h, format!("导入失败 · {e}"))
+    } else if edit(|e| e.loading.is_some()) {
+        SetTimer(h, CLIP_TIMER, 125, None);
     }
     InvalidateRect(h, null(), 0);
 }
 // TrackPopupMenu runs a nested message loop. Release all editor and hub
 // borrows before showing it so redraws and device notifications can proceed.
 unsafe fn output_menu(h: HWND, action: Action) -> Result<()> {
-    let (values, current, bottom) = edit(|e| {
+    let (values, current, right, bottom, style) = edit(|e| -> Result<_> {
         let s = e.hub.get();
-        if action == Rate {
-            (RATES, s.interval as u8, 382)
+        let id = s.theme.id;
+        if action == TimeMode {
+            let (_, x, y, w, h) = e
+                .mode_button()
+                .ok_or_else(|| anyhow::anyhow!("当前主题不支持时段"))?;
+            let values = crate::daylight::Mode::choices(id)
+                .iter()
+                .map(|&mode| {
+                    let label = if mode == crate::daylight::Mode::Auto {
+                        "自动 · 跟随本机时间"
+                    } else {
+                        mode.label()
+                    };
+                    (mode as u8, label.to_owned())
+                })
+                .collect::<Vec<_>>();
+            Ok((values, e.mode(id) as u8, x + w, y + h, id))
+        } else if action == Rate {
+            let values = RATES.iter().map(|&v| (v, format!("{v} 秒"))).collect();
+            Ok((values, s.interval as u8, 186, 382, id))
         } else {
-            (LIGHTS, s.theme.light, 422)
+            let values = LIGHTS.iter().map(|&v| (v, format!("{v}%"))).collect();
+            Ok((values, s.theme.light, 186, 422, id))
         }
-    });
-    let mut rect: RECT = zeroed();
-    ensure!(GetClientRect(h, &mut rect) != 0, "无法定位下拉栏");
-    let scale = (rect.right as f32 / WIDTH as f32).min(rect.bottom as f32 / HEIGHT as f32);
+    })?;
+    let layout = edit(|e| e.layout);
     let mut at = POINT {
-        x: (186. * scale).round() as i32,
-        y: (bottom as f32 * scale).round() as i32,
+        x: layout.px(right),
+        y: layout.px(bottom),
     };
     ensure!(ClientToScreen(h, &mut at) != 0, "无法定位下拉菜单");
     let menu = CreatePopupMenu();
     ensure!(!menu.is_null(), "无法创建下拉菜单");
-    for &value in values {
-        let label = if action == Rate {
-            format!("{value} 秒")
-        } else {
-            format!("{value}%")
-        };
+    for (value, label) in values {
         let flags = if value == current {
             MF_STRING | MF_CHECKED
         } else {
@@ -183,7 +273,7 @@ unsafe fn output_menu(h: HWND, action: Action) -> Result<()> {
         null(),
     );
     DestroyMenu(menu);
-    if choice != 0 {
+    if choice != 0 && (action != TimeMode || edit(|e| e.hub.get().theme.id == style)) {
         edit(|e| e.select_output(action, choice as u8))?;
     }
     Ok(())
@@ -194,8 +284,8 @@ unsafe fn run_action(h: HWND, a: Action) {
     }
     match a {
         Tray => hide(h),
-        File => file(h),
-        Rate | Light => {
+        File | ImportClip => file(h, a == ImportClip),
+        Rate | Light | TimeMode => {
             if let Err(err) = output_menu(h, a) {
                 note(h, err.to_string());
             }
@@ -271,27 +361,65 @@ unsafe fn run_action(h: HWND, a: Action) {
             }
         }
     }
+    touch_timer(h);
     InvalidateRect(h, null(), 0);
 }
-/// 将物理客户区坐标精准折算回 1168×668 逻辑坐标。
-unsafe fn coords(h: HWND, l: LPARAM) -> (i32, i32) {
-    let mut r = zeroed();
-    GetClientRect(h, &mut r);
-    if r.right <= 0 || r.bottom <= 0 {
-        return (-1, -1);
-    }
-    (
-        (l as i16 as i32) * WIDTH / r.right,
-        ((l >> 16) as i16 as i32) * HEIGHT / r.bottom,
-    )
+fn client_point(l: LPARAM) -> (i32, i32) {
+    (l as i16 as i32, (l >> 16) as i16 as i32)
 }
-unsafe fn locate(h: HWND, l: LPARAM) -> Option<Action> {
-    let (x, y) = coords(h, l);
-    edit(|e| e.action_at(x, y))
+fn locate(l: LPARAM) -> Option<Action> {
+    edit(|e| {
+        let (x, y) = client_point(l);
+        let (x, y) = e.layout.logical(x, y);
+        e.action_at(x, y)
+    })
+}
+
+const STYLE: WINDOW_STYLE = WS_OVERLAPPEDWINDOW;
+
+unsafe fn frame_size(dpi: u32) -> (i32, i32) {
+    let mut r: RECT = zeroed();
+    if AdjustWindowRectExForDpi(&mut r, STYLE, 0, 0, dpi) == 0 {
+        AdjustWindowRect(&mut r, STYLE, 0);
+    }
+    (r.right - r.left, r.bottom - r.top)
+}
+
+fn window_size(scale: f32, frame: (i32, i32), work: RECT) -> (i32, i32) {
+    let width = (work.right - work.left - frame.0 - 24).max(1);
+    let height = (work.bottom - work.top - frame.1 - 24).max(1);
+    let scale = scale
+        .min(width as f32 / WIDTH as f32)
+        .min(height as f32 / HEIGHT as f32);
+    (
+        (WIDTH as f32 * scale).round() as i32 + frame.0,
+        (HEIGHT as f32 * scale).round() as i32 + frame.1,
+    )
 }
 unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
         WM_ERASEBKGND => return 1,
+        WM_GETMINMAXINFO => {
+            let mut info: MONITORINFO = zeroed();
+            info.cbSize = size_of_val(&info) as u32;
+            let monitor = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+            if GetMonitorInfoW(monitor, &mut info) == 0 {
+                return DefWindowProcW(h, msg, w, l);
+            }
+            let dpi = GetDpiForWindow(h).max(96);
+            let (x, y) = window_size(0.75 * dpi as f32 / 96., frame_size(dpi), info.rcWork);
+            (*(l as *mut MINMAXINFO)).ptMinTrackSize = POINT { x, y };
+        }
+        // Keep the original client size and maximized state when minimizing to tray.
+        WM_SYSCOMMAND if w as u32 & 0xfff0 == SC_MINIMIZE => hide(h),
+        WM_SIZE if w == SIZE_MINIMIZED as usize => hide(h),
+        WM_SIZE => {
+            let mut rect: RECT = zeroed();
+            if GetClientRect(h, &mut rect) != 0 && rect.right > 0 && rect.bottom > 0 {
+                edit(|e| e.resize(rect.right, rect.bottom));
+                InvalidateRect(h, null(), 0);
+            }
+        }
         WM_DPICHANGED => {
             let suggested = &*(l as *const RECT);
             SetWindowPos(
@@ -309,7 +437,10 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
         }
         WM_POWERBROADCAST => {
             match w as u32 {
-                PBT_APMSUSPEND => edit(|e| e.hub.power(true)),
+                PBT_APMSUSPEND => edit(|e| {
+                    e.cancel_touch();
+                    e.hub.power(true)
+                }),
                 PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMECRITICAL => edit(|e| e.hub.power(false)),
                 PBT_APMRESUMESUSPEND => edit(|e| {
                     let suspended = e.hub.get().sleeping;
@@ -387,6 +518,30 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
                 KillTimer(h, ICON_RETRY);
             }
         }
+        WM_TIMER if w == CLIP_TIMER => {
+            if edit(|e| e.loading.as_ref().is_none_or(|j| j.is_finished())) {
+                KillTimer(h, CLIP_TIMER);
+                if let Err(err) = edit(|e| e.finish_import()) {
+                    note(h, format!("视频导入失败 · {err}"));
+                }
+                InvalidateRect(h, null(), 0);
+            }
+        }
+        TOUCH | WM_TIMER if msg == TOUCH || w == TOUCH_TIMER => {
+            let was_home = edit(|e| e.touch.page() == crate::touch::Page::Theme);
+            edit(|e| e.touch_tick(h as usize));
+            if !edit(|e| e.touch.timer())
+                || was_home != edit(|e| e.touch.page() == crate::touch::Page::Theme)
+            {
+                touch_timer(h);
+            }
+            if IsWindowVisible(h) != 0 && edit(|e| e.changed()) {
+                InvalidateRect(h, null(), 0);
+            }
+        }
+        FRAME | WM_TIMER if (msg == FRAME || w == UPDATE) && edit(|e| e.restoring()) => {
+            finish_restore(h);
+        }
         FRAME | WM_TIMER => {
             if IsWindowVisible(h) != 0
                 && edit(|e| {
@@ -410,12 +565,29 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
             ));
             return 1;
         }
-        WM_MOUSEMOVE | 0x02a3 => {
-            let a = if msg == WM_MOUSEMOVE {
-                locate(h, l)
+        WM_LBUTTONDOWN if edit(|e| e.view == View::Touch) => {
+            if let Some((x, y)) = mouse_surface(l) {
+                SetCapture(h);
+                edit(|e| e.touch.mouse = true);
+                mouse_sample(h, crate::touch_hid::Sample::Finger(u32::MAX, x, y));
             } else {
-                None
-            };
+                return DefWindowProcW(h, msg, w, l);
+            }
+        }
+        WM_MOUSEMOVE if edit(|e| e.touch.mouse) => {
+            if let Some((x, y)) = mouse_surface(l) {
+                mouse_sample(h, crate::touch_hid::Sample::Finger(u32::MAX, x, y));
+            } else {
+                mouse_sample(h, crate::touch_hid::Sample::Reject);
+            }
+        }
+        WM_CAPTURECHANGED | WM_CANCELMODE if edit(|e| e.touch.mouse) => {
+            edit(|e| e.touch.mouse = false);
+            mouse_sample(h, crate::touch_hid::Sample::Reject);
+            mouse_sample(h, crate::touch_hid::Sample::Up);
+        }
+        WM_MOUSEMOVE | 0x02a3 => {
+            let a = if msg == WM_MOUSEMOVE { locate(l) } else { None };
             if edit(|e| {
                 if e.hover == a {
                     return false;
@@ -432,8 +604,18 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
                 InvalidateRect(h, null(), 0);
             }
         }
+        WM_LBUTTONUP if edit(|e| e.touch.mouse) => {
+            edit(|e| e.touch.mouse = false);
+            ReleaseCapture();
+            if let Some((x, y)) = mouse_surface(l) {
+                mouse_sample(h, crate::touch_hid::Sample::Finger(u32::MAX, x, y));
+            } else {
+                mouse_sample(h, crate::touch_hid::Sample::Reject);
+            }
+            mouse_sample(h, crate::touch_hid::Sample::Up);
+        }
         WM_LBUTTONUP => {
-            if let Some(a) = locate(h, l) {
+            if let Some(a) = locate(l) {
                 edit(|e| e.focus = None);
                 run_action(h, a);
             }
@@ -473,7 +655,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
                     }
                 }
                 VK_F4 | VK_DOWN if l & (1 << 30) == 0 => {
-                    if let Some(a @ (Rate | Light)) = edit(|e| e.focus) {
+                    if let Some(a @ (Rate | Light | TimeMode)) = edit(|e| e.focus) {
                         run_action(h, a);
                     }
                 }
@@ -484,7 +666,8 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
                     InvalidateRect(h, null(), 0);
                 }
                 VK_PRIOR | VK_NEXT if edit(|e| e.view == View::Gallery) => {
-                    let delta = if key == VK_NEXT { 126 } else { -126 };
+                    let row = edit(|e| e.layout.gallery.row_step());
+                    let delta = if key == VK_NEXT { row } else { -row };
                     if edit(|e| e.scroll_gallery(delta)) {
                         InvalidateRect(h, null(), 0);
                     }
@@ -564,8 +747,8 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
                         }
                     }
                     4 => {
-                        restore(h);
                         run_action(h, Settings);
+                        restore(h);
                     }
                     5 => {
                         run_action(h, Check);
@@ -593,14 +776,12 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
         }
         WM_DESTROY => {
             edit(|e| {
+                e.cancel_touch();
                 e.hub.notify_window(0);
                 e.hub.stop();
             });
             tray(h, NIM_DELETE);
             PostQuitMessage(0);
-        }
-        WM_SIZE if w == SIZE_MINIMIZED as usize => {
-            hide(h);
         }
         _ if msg != 0 && msg == EXPLORER.load(std::sync::atomic::Ordering::Relaxed) => {
             if !tray(h, NIM_ADD) && !tray(h, NIM_MODIFY) {
@@ -678,34 +859,22 @@ pub fn run(login_start: bool) -> Result<()> {
             std::sync::atomic::Ordering::Relaxed,
         );
         let hub = e.hub.clone();
+        if !login_start && good {
+            e.view = View::Touch
+        }
         EDITOR.with_borrow_mut(|v| *v = Some(e));
         let mut work: RECT = zeroed();
         ensure!(
             SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut work as *mut RECT).cast(), 0) != 0,
             "读取工作区尺寸失败"
         );
-        let sys_dpi = GetDpiForSystem().max(96) as f32;
-        let max_sx = (work.right - work.left - 32).max(640) as f32 / WIDTH as f32;
-        let max_sy = (work.bottom - work.top - 72).max(400) as f32 / HEIGHT as f32;
-        let scale = (sys_dpi / 96.0).min(max_sx).min(max_sy).max(0.75);
-        let cw = (WIDTH as f32 * scale).round() as i32;
-        let ch = (HEIGHT as f32 * scale).round() as i32;
-        let style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-        let mut r = RECT {
-            left: 0,
-            top: 0,
-            right: cw,
-            bottom: ch,
-        };
-        if AdjustWindowRectExForDpi(&mut r, style, 0, 0, sys_dpi as u32) == 0 {
-            AdjustWindowRect(&mut r, style, 0);
-        }
-        let (wd, ht) = (r.right - r.left, r.bottom - r.top);
+        let dpi = GetDpiForSystem().max(96);
+        let (wd, ht) = window_size(dpi as f32 / 96., frame_size(dpi), work);
         let h = CreateWindowExW(
             0,
             class,
             wide(concat!("PaneLite ", env!("CARGO_PKG_VERSION"))).as_ptr(),
-            style,
+            STYLE,
             (work.left + work.right - wd) / 2,
             (work.top + work.bottom - ht) / 2,
             wd,
@@ -735,10 +904,10 @@ pub fn run(login_start: bool) -> Result<()> {
         // 仅在开机自启（--login）时静默收至托盘；手动双击启动始终弹出主窗口。
         let hidden = silent && login_start;
         if hidden {
-            edit(|e| e.show(false));
+            edit(Editor::hide);
         }
         hub.notify_window(h as usize);
-        if push {
+        if push && login_start {
             hub.change(|s| s.switch(true));
         }
         let workers = hub.start(None);
@@ -766,6 +935,23 @@ pub fn run(login_start: bool) -> Result<()> {
         Ok(())
     }
 }
+#[test]
+fn initial_window_and_tracking_size_fit_the_work_area() {
+    let work = RECT {
+        left: 100,
+        top: 100,
+        right: 1124,
+        bottom: 820,
+    };
+    for scale in [0.75, 1., 1.25, 1.5, 2.] {
+        let (w, h) = window_size(scale, (16, 39), work);
+        assert!(w <= 1024 && h <= 720);
+        assert!(((w - 16) * HEIGHT - (h - 39) * WIDTH).abs() < WIDTH);
+    }
+    assert_ne!(STYLE & WS_THICKFRAME, 0);
+    assert_ne!(STYLE & WS_MAXIMIZEBOX, 0);
+}
+
 pub fn alert(error: &str) {
     unsafe {
         MessageBoxW(

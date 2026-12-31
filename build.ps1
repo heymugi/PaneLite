@@ -36,7 +36,7 @@ try {
     }
     cargo build --release --locked
     if ($LASTEXITCODE) { throw "编译失败" }
-    $targets = @{'vklight-sensors.exe'='PaneLite-Sensors.exe';'vklight.exe'='PaneLite.exe'}
+    $targets = @{'vklight-sensors.exe'='PaneLite-Sensors.exe';'vklight.exe'='PaneLite.exe';'vklight-video.exe'='PaneLite-Video.exe'}
     $dist = Join-Path $PSScriptRoot "dist/PaneLite-$version"
     New-Item -ItemType Directory -Path $dist -Force | Out-Null
     $stamp = Get-Date -Format yyyyMMdd-HHmmss-fff
@@ -58,5 +58,12 @@ try {
             Copy-Item -LiteralPath $output -Destination "$work/$stamp-fan-$name"
         }
         Copy-Item -LiteralPath "$fanStage/$name" -Destination $output
+    }
+    $pclips = Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'assets') -Filter '*.pclip' -File -ErrorAction SilentlyContinue
+    if ($pclips) {
+        New-Item -ItemType Directory -Path "$dist/assets" -Force | Out-Null
+        foreach ($clip in $pclips) {
+            Copy-Item -LiteralPath $clip.FullName -Destination (Join-Path "$dist/assets" $clip.Name) -Force
+        }
     }
 } finally { Pop-Location }

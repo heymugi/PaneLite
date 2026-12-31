@@ -150,7 +150,13 @@ fn palette(theme: &Theme) -> Palette {
 
 pub fn background(theme: &Theme) -> Canvas {
     let mut b = if let Some(p) = &theme.art {
-        Canvas(p.0.clone())
+        if p.0.width() == 960 && p.0.height() == 360 {
+            Canvas(p.0.clone())
+        } else {
+            let mut enlarged = Canvas::frame(0);
+            enlarged.blit(0, 0, 960, 360, p);
+            enlarged
+        }
     } else {
         gfx::studio_surface(theme.id.saturating_sub(LEGACY_FIRST))
     };
@@ -211,6 +217,26 @@ pub fn background(theme: &Theme) -> Canvas {
     b
 }
 
+// Premultiplied cover baked once for the movie. Keep glass controls legible on bright footage.
+pub fn film_cover(theme: &Theme) -> Canvas {
+    let mut b = Canvas::frame(0);
+    let tint = theme.desk.shade as u32 * 158 / 100;
+    for px in b.0.data_mut().as_chunks_mut::<4>().0 {
+        *px = [
+            (10 * tint / 255) as u8,
+            (12 * tint / 255) as u8,
+            (16 * tint / 255) as u8,
+            tint as u8,
+        ];
+    }
+    let mut pal = palette(theme);
+    pal.card_a_top = 148;
+    pal.card_a_bot = 164;
+    for (i, &(x, y)) in POSITIONS.iter().enumerate() {
+        module_card(&mut b, x, y, i < 2, pal);
+    }
+    b
+}
 fn module_card(b: &mut Canvas, x: i32, y: i32, tall: bool, pal: Palette) {
     let h = if tall { 168. } else { 78. };
     gfx::glass_card(
